@@ -1,0 +1,247 @@
+// Port of src/common/parser/OscParser.ts. `end()` returns `Task<bool>?` (upstream `void | Promise<boolean>`):
+// null means done, a task means paused; call `end` again with the resolved value as `promiseResult`.
+import { IOscHandler, ISubParserStackState } from "./Types";
+import { OscState, ParserConstants } from "./Constants";
+import { utf32ToString } from "../input/TextDecoder";
+import { IDisposable, toDisposable } from "../Lifecycle";
+import { LimitedStringBuilder } from "../StringBuilder";
+
+IOscHandler[] EMPTY_HANDLERS = [];
+
+export class OscParser extends IDisposable {
+  int _state = OscState.START;
+  IOscHandler[] _active = EMPTY_HANDLERS;
+  int _id = -1;
+  Map<int, IOscHandler[]> _handlers = new Map();
+  func(int, string, string|bool|null)->void _handlerFb = (int ident, string action, string|bool|null payload) => { };
+  ISubParserStackState _stack = new ISubParserStackState();
+
+  init() {
+    super();
+  }
+
+  IDisposable registerHandler(int ident, IOscHandler handler) {
+    IOscHandler[]? existing = this._handlers.get(ident);
+    IOscHandler[] handlerList = [];
+    if (existing != null) {
+      handlerList = existing;
+    } else {
+      this._handlers.set(ident, handlerList);
+    }
+    handlerList.push(handler);
+    return toDisposable(() => {
+      int handlerIndex = handlerList.indexOf(handler);
+      if (handlerIndex != -1) {
+        handlerList.splice(handlerIndex, 1);
+      }
+    });
+  }
+  void clearHandler(int ident) {
+    if (this._handlers.has(ident)) {
+      this._handlers.delete(ident);
+    }
+  }
+  void setHandlerFallback(func(int, string, string|bool|null)->void handler) {
+    this._handlerFb = handler;
+  }
+
+  override void dispose() {
+    this._handlers = new Map();
+    this._handlerFb = (int ident, string action, string|bool|null payload) => { };
+    this._active = EMPTY_HANDLERS;
+  }
+
+  void reset() {
+    // force cleanup handlers if payload was already sent
+    if (this._state == OscState.PAYLOAD) {
+      int j = this._active.length - 1;
+      if (this._stack.paused) {
+        j = this._stack.loopPosition - 1;
+      }
+      for (; j >= 0; --j) {
+        this._active[j].end(false);
+      }
+    }
+    this._stack.paused = false;
+    this._active = EMPTY_HANDLERS;
+    this._id = -1;
+    this._state = OscState.START;
+  }
+
+  void _start() {
+    this._active = this._handlers.get(this._id) ?? EMPTY_HANDLERS;
+    if (this._active.length == 0) {
+      this._handlerFb(this._id, "START", null);
+    } else {
+      for (int j = this._active.length - 1; j >= 0; j--) {
+        this._active[j].start();
+      }
+    }
+  }
+
+  void _put(Uint32Array data, int start, int end) {
+    if (this._active.length == 0) {
+      this._handlerFb(this._id, "PUT", utf32ToString(data, start, end));
+    } else {
+      for (int j = this._active.length - 1; j >= 0; j--) {
+        this._active[j].put(data, start, end);
+      }
+    }
+  }
+
+  void start() {
+    // always reset leftover handlers
+    this.reset();
+    this._state = OscState.ID;
+  }
+
+  /**
+   * Put data to current OSC command.
+   * Expects the identifier of the OSC command in the form
+   * OSC id ; payload ST/BEL
+   * Payload chunks are not further processed and get
+   * directly passed to the handlers.
+   */
+  void put(Uint32Array data, int start, int end) {
+    if (this._state == OscState.ABORT) {
+      return;
+    }
+    if (this._state == OscState.ID) {
+      while (start < end) {
+        int code = data[start];
+        start++;
+        if (code == 0x3b) {
+          this._state = OscState.PAYLOAD;
+          this._start();
+          break;
+        }
+        if (code < 0x30 || 0x39 < code) {
+          this._state = OscState.ABORT;
+          return;
+        }
+        if (this._id == -1) {
+          this._id = 0;
+        }
+        this._id = this._id * 10 + code - 48;
+      }
+    }
+    if (this._state == OscState.PAYLOAD && end - start > 0) {
+      this._put(data, start, end);
+    }
+  }
+
+  /**
+   * Indicates end of an OSC command.
+   * Whether the OSC got aborted or finished normally
+   * is indicated by `success`.
+   */
+  Task<bool>? end(bool success, bool promiseResult = true) {
+    if (this._state == OscState.START) {
+      return null;
+    }
+    // do nothing if command was faulty
+    if (this._state != OscState.ABORT) {
+      // if we are still in ID state and get an early end
+      // means that the command has no payload thus we still have
+      // to announce START and send END right after
+      if (this._state == OscState.ID) {
+        this._start();
+      }
+
+      if (this._active.length == 0) {
+        this._handlerFb(this._id, "END", success);
+      } else {
+        bool handlerResult = false;
+        int j = this._active.length - 1;
+        bool fallThrough = false;
+        if (this._stack.paused) {
+          j = this._stack.loopPosition - 1;
+          handlerResult = promiseResult;
+          fallThrough = this._stack.fallThrough;
+          this._stack.paused = false;
+        }
+        if (!fallThrough && handlerResult == false) {
+          for (; j >= 0; j--) {
+            bool|Task<bool> r = this._active[j].end(success);
+            if (!(r is bool)) {
+              this._stack.paused = true;
+              this._stack.loopPosition = j;
+              this._stack.fallThrough = false;
+              return r;
+            }
+            if (r == true) {
+              break;
+            }
+          }
+          j--;
+        }
+        // cleanup left over handlers
+        // we always have to call .end for proper cleanup,
+        // here we use `success` to indicate whether a handler should execute
+        for (; j >= 0; j--) {
+          bool|Task<bool> r = this._active[j].end(false);
+          if (!(r is bool)) {
+            this._stack.paused = true;
+            this._stack.loopPosition = j;
+            this._stack.fallThrough = true;
+            return r;
+          }
+        }
+      }
+    }
+    this._active = EMPTY_HANDLERS;
+    this._id = -1;
+    this._state = OscState.START;
+    return null;
+  }
+}
+
+/**
+ * Convenient class to allow attaching string based handler functions
+ * as OSC handlers.
+ */
+export class OscHandler extends IOscHandler {
+  LimitedStringBuilder _data = new LimitedStringBuilder(ParserConstants.PAYLOAD_LIMIT);
+  bool _hitLimit = false;
+  func(string)->bool|Task<bool> _handler;
+
+  init(func(string)->bool|Task<bool> _handler) {
+    super();
+    this._handler = _handler;
+  }
+
+  override void start() {
+    this._data.reset();
+    this._hitLimit = false;
+  }
+
+  override void put(Uint32Array data, int start, int end) {
+    if (this._hitLimit) {
+      return;
+    }
+    if (this._data.append(utf32ToString(data, start, end))) {
+      this._hitLimit = true;
+    }
+  }
+
+  override bool|Task<bool> end(bool success) {
+    bool|Task<bool> ret = false;
+    if (this._hitLimit) {
+      ret = false;
+    } else if (success) {
+      ret = this._handler(this._data.toString());
+      if (!(ret is bool)) {
+        // need to hold data until `ret` got resolved
+        // dont care for errors, data will be freed anyway on next start
+        return ret.then((bool res) => {
+          this._data.reset();
+          this._hitLimit = false;
+          return res;
+        });
+      }
+    }
+    this._data.reset();
+    this._hitLimit = false;
+    return ret;
+  }
+}

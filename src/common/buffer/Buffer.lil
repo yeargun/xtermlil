@@ -1,0 +1,715 @@
+// Port of src/common/buffer/Buffer.ts. logService is dropped.
+// Getters as methods: hasScrollback(), isCursorInViewport(); private _isReflowEnabled().
+// `tabs` is a Map<int, bool>. `savedCharset(s)` use CharsetService's `Map<string, string>?` (null =
+// no charset; upstream DEFAULT_CHARSET is undefined at that point, see data/Charsets).
+// MAX_BUFFER_SIZE is int32 max (upstream 2^32 - 1); the scrollback option is clamped there too.
+import { CircularList, IInsertEvent, IDeleteEvent } from "../CircularList";
+import { Disposable, toDisposable } from "../Lifecycle";
+import { TaskQueue, newIdleTaskQueue } from "../TaskQueue";
+import { imin, imax, newError } from "../Host";
+import { AttributeData, ExtendedAttrs } from "./AttributeData";
+import { BufferLine, DEFAULT_ATTR_DATA } from "./BufferLine";
+import { getWrappedLineTrimmedLength, reflowLargerApplyNewLayout, reflowLargerCreateNewLayout, reflowLargerGetLinesToRemove, reflowSmallerGetNewLineLengths, INewLayoutResult } from "./BufferReflow";
+import { CellData, cellFromCharData } from "./CellData";
+import { CharData } from "./Types";
+import { NULL_CELL_CHAR, NULL_CELL_CODE, NULL_CELL_WIDTH, WHITESPACE_CELL_CHAR, WHITESPACE_CELL_CODE, WHITESPACE_CELL_WIDTH } from "./Constants";
+import { Marker } from "./Marker";
+import { OptionsService } from "../services/OptionsService";
+import { BufferService } from "../services/BufferService";
+
+export const int MAX_BUFFER_SIZE = 2147483647; // upstream 2^32 - 1; int32 here
+
+export class WrappedRange {
+  int first;
+  int last;
+  init(int first, int last) {
+    this.first = first;
+    this.last = last;
+  }
+}
+
+class InsertGroup {
+  int start;
+  BufferLine[] newLines;
+  init(int start, BufferLine[] newLines) {
+    this.start = start;
+    this.newLines = newLines;
+  }
+}
+
+// A terminal buffer: text content, cursor position and scroll position.
+export class Buffer extends Disposable {
+  CircularList<BufferLine> lines;
+  int ydisp = 0;
+  int ybase = 0;
+  int y = 0;
+  int x = 0;
+  int scrollBottom;
+  int scrollTop;
+  Map<int, bool> tabs = new Map();
+  int savedY = 0;
+  int savedX = 0;
+  AttributeData savedCurAttrData = DEFAULT_ATTR_DATA.clone();
+  Map<string, string>? savedCharset = null;
+  (Map<string, string>?)[] savedCharsets = [];
+  int savedGlevel = 0;
+  bool savedOriginMode = false;
+  bool savedWraparoundMode = true;
+  Marker[] markers = [];
+  CellData _nullCell = cellFromCharData(new CharData(0, NULL_CELL_CHAR, NULL_CELL_WIDTH, NULL_CELL_CODE));
+  CellData _whitespaceCell = cellFromCharData(new CharData(0, WHITESPACE_CELL_CHAR, WHITESPACE_CELL_WIDTH, WHITESPACE_CELL_CODE));
+  int _cols;
+  int _rows;
+  bool _isClearing = false;
+  TaskQueue _memoryCleanupQueue;
+  int _memoryCleanupPosition = 0;
+  bool _hasScrollback;
+  OptionsService _optionsService;
+  BufferService _bufferService;
+
+  init(bool hasScrollback, OptionsService optionsService, BufferService bufferService) {
+    super();
+    this._hasScrollback = hasScrollback;
+    this._optionsService = optionsService;
+    this._bufferService = bufferService;
+    this._cols = bufferService.cols;
+    this._rows = bufferService.rows;
+    this.lines = new CircularList(this._getCorrectBufferLength(this._rows));
+    this.scrollTop = 0;
+    this.scrollBottom = this._rows - 1;
+    this.setupTabStops();
+    this._memoryCleanupQueue = newIdleTaskQueue();
+    this._register(toDisposable(() => this._memoryCleanupQueue.clear()));
+    this._register(toDisposable(() => this.clearAllMarkers()));
+  }
+
+  BufferLine _line(int i) {
+    BufferLine? l = this.lines.get(i);
+    if (l == null) {
+      throw newError("Buffer: missing line " + i);
+    }
+    return l;
+  }
+
+  CellData getNullCell(AttributeData? attr = null) {
+    if (attr != null) {
+      this._nullCell.fg = attr.fg;
+      this._nullCell.bg = attr.bg;
+      this._nullCell.extended = attr.extended;
+    } else {
+      this._nullCell.fg = 0;
+      this._nullCell.bg = 0;
+      this._nullCell.extended = new ExtendedAttrs();
+    }
+    return this._nullCell;
+  }
+
+  CellData getWhitespaceCell(AttributeData? attr = null) {
+    if (attr != null) {
+      this._whitespaceCell.fg = attr.fg;
+      this._whitespaceCell.bg = attr.bg;
+      this._whitespaceCell.extended = attr.extended;
+    } else {
+      this._whitespaceCell.fg = 0;
+      this._whitespaceCell.bg = 0;
+      this._whitespaceCell.extended = new ExtendedAttrs();
+    }
+    return this._whitespaceCell;
+  }
+
+  BufferLine getBlankLine(AttributeData attr, bool isWrapped = false) {
+    return new BufferLine(this._bufferService.cols, this.getNullCell(attr), isWrapped);
+  }
+
+  bool hasScrollback() {
+    return this._hasScrollback && this.lines.maxLength() > this._rows;
+  }
+
+  bool isCursorInViewport() {
+    int absoluteY = this.ybase + this.y;
+    int relativeY = absoluteY - this.ydisp;
+    return relativeY >= 0 && relativeY < this._rows;
+  }
+
+  // The correct buffer length for `rows`, the scrollback option and whether this buffer has
+  // scrollback.
+  int _getCorrectBufferLength(int rows) {
+    if (!this._hasScrollback) {
+      return rows;
+    }
+    float r = rows;
+    float sb = this._optionsService.rawOptions.scrollback;
+    float correctBufferLength = r + sb;
+    float maxSize = MAX_BUFFER_SIZE;
+    if (correctBufferLength > maxSize) {
+      return MAX_BUFFER_SIZE;
+    }
+    return correctBufferLength.toInt();
+  }
+
+  void setWrapped(int absrow, bool value) {
+    BufferLine? line = this.lines.get(absrow);
+    if (line != null) {
+      line.isWrapped = value;
+    }
+  }
+
+  // Fills the buffer's viewport with blank lines.
+  void fillViewportRows(AttributeData? fillAttr = null) {
+    if (this.lines.length == 0) {
+      AttributeData attr = fillAttr ?? DEFAULT_ATTR_DATA;
+      int i = this._rows;
+      while (i-- > 0) {
+        this.lines.push(this.getBlankLine(attr));
+      }
+    }
+  }
+
+  // Clears the buffer to its initial state, discarding all previous data.
+  void clear() {
+    this.ydisp = 0;
+    this.ybase = 0;
+    this.y = 0;
+    this.x = 0;
+    this.lines = new CircularList(this._getCorrectBufferLength(this._rows));
+    this.scrollTop = 0;
+    this.scrollBottom = this._rows - 1;
+    this.setupTabStops();
+  }
+
+  bool _isWindowsPtyHint() {
+    JsValue w = this._optionsService.rawOptions.windowsPty;
+    if (!w.truthy()) {
+      return false;
+    }
+    return w.backend != undefined || w.buildNumber != undefined;
+  }
+
+  // Resizes the buffer, adjusting its data accordingly.
+  void resize(int newCols, int newRows) {
+    // store reference to null cell with default attrs
+    CellData nullCell = this.getNullCell(DEFAULT_ATTR_DATA);
+
+    // count bufferlines with overly big memory to be cleaned afterwards
+    int dirtyMemoryLines = 0;
+
+    // Increase max length if needed before adjustments to allow space to fill as required.
+    int newMaxLength = this._getCorrectBufferLength(newRows);
+    if (newMaxLength > this.lines.maxLength()) {
+      this.lines.setMaxLength(newMaxLength);
+    }
+
+    // The following adjustments should only happen if the buffer has been initialized/filled.
+    if (this.lines.length > 0) {
+      // Deal with columns increasing (reducing needs to happen after reflow)
+      if (this._cols < newCols) {
+        for (int i = 0; i < this.lines.length; i++) {
+          if (this._line(i).resize(newCols, nullCell)) {
+            dirtyMemoryLines++;
+          }
+        }
+      }
+
+      // Resize rows in both directions as needed
+      int addToY = 0;
+      if (this._rows < newRows) {
+        for (int y = this._rows; y < newRows; y++) {
+          if (this.lines.length < newRows + this.ybase) {
+            if (this._isWindowsPtyHint()) {
+              // Just add the new missing rows on Windows as conpty reprints the screen with its
+              // view of the world. Once a line enters scrollback for conpty it remains there
+              this.lines.push(new BufferLine(newCols, nullCell, false));
+            } else {
+              if (this.ybase > 0 && this.lines.length <= this.ybase + this.y + addToY + 1) {
+                // There is room above the buffer and there are no empty elements below the line,
+                // scroll up
+                this.ybase--;
+                addToY++;
+                if (this.ydisp > 0) {
+                  // Viewport is at the top of the buffer, must increase downwards
+                  this.ydisp--;
+                }
+              } else {
+                // Add a blank line if there is no buffer left at the top to scroll to, or if there
+                // are blank lines after the cursor
+                this.lines.push(new BufferLine(newCols, nullCell, false));
+              }
+            }
+          }
+        }
+      } else {
+        for (int y = this._rows; y > newRows; y--) {
+          if (this.lines.length > newRows + this.ybase) {
+            if (this.lines.length > this.ybase + this.y + 1) {
+              // The line is a blank line below the cursor, remove it
+              this.lines.pop();
+            } else {
+              // The line is the cursor, scroll down
+              this.ybase++;
+              this.ydisp++;
+            }
+          }
+        }
+      }
+
+      // Reduce max length if needed after adjustments, this is done after as it would otherwise
+      // cut data from the bottom of the buffer.
+      if (newMaxLength < this.lines.maxLength()) {
+        // Trim from the top of the buffer and adjust ybase and ydisp.
+        int amountToTrim = this.lines.length - newMaxLength;
+        if (amountToTrim > 0) {
+          this.lines.trimStart(amountToTrim);
+          this.ybase = imax(this.ybase - amountToTrim, 0);
+          this.ydisp = imax(this.ydisp - amountToTrim, 0);
+          this.savedY = imax(this.savedY - amountToTrim, 0);
+        }
+        this.lines.setMaxLength(newMaxLength);
+      }
+
+      // Make sure that the cursor stays on screen
+      this.x = imin(this.x, newCols - 1);
+      this.y = imin(this.y, newRows - 1);
+      if (addToY != 0) {
+        this.y += addToY;
+      }
+      this.savedX = imin(this.savedX, newCols - 1);
+
+      this.scrollTop = 0;
+    }
+
+    this.scrollBottom = newRows - 1;
+
+    if (this._isReflowEnabled()) {
+      this._reflow(newCols, newRows);
+
+      // Trim the end of the line off if cols shrunk
+      if (this._cols > newCols) {
+        for (int i = 0; i < this.lines.length; i++) {
+          if (this._line(i).resize(newCols, nullCell)) {
+            dirtyMemoryLines++;
+          }
+        }
+      }
+    }
+
+    this._cols = newCols;
+    this._rows = newRows;
+
+    // Ensure the cursor position invariant: ybase + y must be within buffer bounds. This can be
+    // violated during reflow or when shrinking rows.
+    if (this.lines.length > 0) {
+      int maxY = imax(0, this.lines.length - this.ybase - 1);
+      this.y = imin(this.y, maxY);
+    }
+
+    this._memoryCleanupQueue.clear();
+    // schedule memory cleanup only, if more than 10% of the lines are affected
+    float dirty = dirtyMemoryLines;
+    float lineCount = this.lines.length;
+    if (dirty > 0.1 * lineCount) {
+      this._memoryCleanupPosition = 0;
+      this._memoryCleanupQueue.enqueue(() => this._batchedMemoryCleanup());
+    }
+  }
+
+  bool _batchedMemoryCleanup() {
+    bool normalRun = true;
+    if (this._memoryCleanupPosition >= this.lines.length) {
+      // cleanup made it once through all lines, thus rescan in loop below to also catch shifted
+      // lines, which should finish rather quick if there are no more cleanups pending
+      this._memoryCleanupPosition = 0;
+      normalRun = false;
+    }
+    int counted = 0;
+    while (this._memoryCleanupPosition < this.lines.length) {
+      counted += this._line(this._memoryCleanupPosition++).cleanupMemory();
+      // cleanup max 100 lines per batch
+      if (counted > 100) {
+        return true;
+      }
+    }
+    // normal runs always need another rescan afterwards; with normalRun=false this was the
+    // final run and the cleanup task can end
+    return normalRun;
+  }
+
+  bool _isReflowEnabled() {
+    JsValue windowsPty = this._optionsService.rawOptions.windowsPty;
+    if (windowsPty.truthy() && windowsPty.buildNumber.truthy()) {
+      JsValue backend = windowsPty.backend;
+      bool isConpty = typeof backend == "string" && (backend as string) == "conpty";
+      return this._hasScrollback && isConpty && (windowsPty.buildNumber as float) >= 21376.0;
+    }
+    return this._hasScrollback;
+  }
+
+  void _reflow(int newCols, int newRows) {
+    if (this._cols == newCols) {
+      return;
+    }
+    // Iterate through rows, ignore the last one as it cannot be wrapped
+    if (newCols > this._cols) {
+      this._reflowLarger(newCols, newRows);
+    } else {
+      this._reflowSmaller(newCols, newRows);
+    }
+  }
+
+  void _reflowLarger(int newCols, int newRows) {
+    bool reflowCursorLine = this._optionsService.rawOptions.reflowCursorLine;
+    int[] toRemove = reflowLargerGetLinesToRemove(this.lines, this._cols, newCols, this.ybase + this.y, this.getNullCell(DEFAULT_ATTR_DATA), reflowCursorLine);
+    if (toRemove.length > 0) {
+      INewLayoutResult newLayoutResult = reflowLargerCreateNewLayout(this.lines, toRemove);
+      reflowLargerApplyNewLayout(this.lines, newLayoutResult.layout);
+      this._reflowLargerAdjustViewport(newCols, newRows, newLayoutResult.countRemoved);
+    }
+  }
+
+  void _reflowLargerAdjustViewport(int newCols, int newRows, int countRemoved) {
+    CellData nullCell = this.getNullCell(DEFAULT_ATTR_DATA);
+    // Adjust viewport based on number of items removed
+    int viewportAdjustments = countRemoved;
+    while (viewportAdjustments-- > 0) {
+      if (this.ybase == 0) {
+        if (this.y > 0) {
+          this.y--;
+        }
+        if (this.lines.length < newRows) {
+          // Add an extra row at the bottom of the viewport
+          this.lines.push(new BufferLine(newCols, nullCell, false));
+        }
+      } else {
+        if (this.ydisp == this.ybase) {
+          this.ydisp--;
+        }
+        this.ybase--;
+      }
+    }
+    this.savedY = imax(this.savedY - countRemoved, 0);
+  }
+
+  void _reflowSmaller(int newCols, int newRows) {
+    bool reflowCursorLine = this._optionsService.rawOptions.reflowCursorLine;
+    CellData nullCell = this.getNullCell(DEFAULT_ATTR_DATA);
+    // Gather all BufferLines that need to be inserted into the Buffer here so that they can be
+    // batched up and only committed once
+    InsertGroup[] toInsert = [];
+    int countToInsert = 0;
+    // Go backwards as many lines may be trimmed and this will avoid considering them
+    for (int y = this.lines.length - 1; y >= 0; y--) {
+      // Check whether this line is a problem
+      BufferLine? firstOrNull = this.lines.get(y);
+      if (firstOrNull == null) {
+        continue;
+      }
+      // `continue` does not narrow; `??` gives the non-null type (the fallback never runs)
+      BufferLine first = firstOrNull ?? this._line(y);
+      if (!first.isWrapped && first.getTrimmedLength() <= newCols) {
+        continue;
+      }
+
+      // Gather wrapped lines (collected bottom-up, then reversed) and adjust y to be the
+      // starting line
+      BufferLine[] reversed = [first];
+      BufferLine nextLine = first;
+      while (nextLine.isWrapped && y > 0) {
+        nextLine = this._line(--y);
+        reversed.push(nextLine);
+      }
+      BufferLine[] wrappedLines = [];
+      for (int r = reversed.length - 1; r >= 0; r--) {
+        wrappedLines.push(reversed[r]);
+      }
+
+      if (!reflowCursorLine) {
+        // If these lines contain the cursor don't touch them, the program will handle fixing up
+        // wrapped lines with the cursor
+        int absoluteY = this.ybase + this.y;
+        if (absoluteY >= y && absoluteY < y + wrappedLines.length) {
+          continue;
+        }
+      }
+
+      int lastLineLength = wrappedLines[wrappedLines.length - 1].getTrimmedLength();
+      int[] destLineLengths = reflowSmallerGetNewLineLengths(wrappedLines, this._cols, newCols);
+      int linesToAdd = destLineLengths.length - wrappedLines.length;
+      int trimmedLines = 0;
+      if (this.ybase == 0 && this.y != this.lines.length - 1) {
+        // If the top section of the buffer is not yet filled
+        trimmedLines = imax(0, this.y - this.lines.maxLength() + linesToAdd);
+      } else {
+        trimmedLines = imax(0, this.lines.length - this.lines.maxLength() + linesToAdd);
+      }
+
+      // Add the new lines
+      BufferLine[] newLines = [];
+      for (int i = 0; i < linesToAdd; i++) {
+        newLines.push(this.getBlankLine(DEFAULT_ATTR_DATA, true));
+      }
+      if (newLines.length > 0) {
+        // countToInsert here gets the actual index, taking into account other inserted items.
+        // using this we can iterate through the list forwards
+        toInsert.push(new InsertGroup(y + wrappedLines.length + countToInsert, newLines));
+        countToInsert += newLines.length;
+      }
+      for (int i = 0; i < newLines.length; i++) {
+        wrappedLines.push(newLines[i]);
+      }
+
+      // Copy buffer data to new locations, this needs to happen backwards to do in-place
+      int destLineIndex = destLineLengths.length - 1;
+      int destCol = destLineLengths.get(destLineIndex) ?? 0;
+      if (destCol == 0) {
+        destLineIndex--;
+        destCol = destLineLengths.get(destLineIndex) ?? 0;
+      }
+      int srcLineIndex = wrappedLines.length - linesToAdd - 1;
+      int srcCol = lastLineLength;
+      while (srcLineIndex >= 0) {
+        int cellsToCopy = imin(srcCol, destCol);
+        BufferLine? destOrNull = wrappedLines.get(destLineIndex);
+        if (destOrNull == null) {
+          // Sanity check that the line exists, this has been known to fail for an unknown reason
+          // which would stop the reflow from happening if an exception would throw.
+          break;
+        }
+        BufferLine dest = destOrNull ?? wrappedLines[0];
+        dest.copyCellsFrom(wrappedLines[srcLineIndex], srcCol - cellsToCopy, destCol - cellsToCopy, cellsToCopy, true);
+        destCol -= cellsToCopy;
+        if (destCol == 0) {
+          destLineIndex--;
+          destCol = destLineLengths.get(destLineIndex) ?? 0;
+        }
+        srcCol -= cellsToCopy;
+        if (srcCol == 0) {
+          srcLineIndex--;
+          int wrappedLinesIndex = imax(srcLineIndex, 0);
+          srcCol = getWrappedLineTrimmedLength(wrappedLines, wrappedLinesIndex, this._cols);
+        }
+      }
+
+      // Null out the end of the line ends if a wide character wrapped to the following line
+      for (int i = 0; i < wrappedLines.length && i < destLineLengths.length; i++) {
+        if (destLineLengths[i] < newCols) {
+          wrappedLines[i].setCell(destLineLengths[i], nullCell);
+        }
+      }
+
+      // Adjust viewport as needed
+      int viewportAdjustments = linesToAdd - trimmedLines;
+      while (viewportAdjustments-- > 0) {
+        if (this.ybase == 0) {
+          if (this.y < newRows - 1) {
+            this.y++;
+            this.lines.pop();
+          } else {
+            this.ybase++;
+            this.ydisp++;
+          }
+        } else {
+          // Ensure ybase does not exceed its maximum value
+          if (this.ybase < imin(this.lines.maxLength(), this.lines.length + countToInsert) - newRows) {
+            if (this.ybase == this.ydisp) {
+              this.ydisp++;
+            }
+            this.ybase++;
+          }
+        }
+      }
+      this.savedY = imin(this.savedY + linesToAdd, this.ybase + newRows - 1);
+    }
+
+    // Rearrange lines in the buffer if there are any insertions, this is done at the end rather
+    // than earlier so that it's a single O(n) pass through the buffer, instead of O(n^2) from many
+    // costly calls to CircularList.splice.
+    if (toInsert.length > 0) {
+      // Record buffer insert events and then play them back backwards so that the indexes are
+      // correct
+      IInsertEvent[] insertEvents = [];
+
+      // Record original lines so they don't get overridden when we rearrange the list
+      BufferLine[] originalLines = [];
+      for (int i = 0; i < this.lines.length; i++) {
+        originalLines.push(this._line(i));
+      }
+      int originalLinesLength = this.lines.length;
+
+      int originalLineIndex = originalLinesLength - 1;
+      int nextToInsertIndex = 0;
+      InsertGroup? nextToInsert = toInsert.get(nextToInsertIndex);
+      this.lines.setLength(imin(this.lines.maxLength(), this.lines.length + countToInsert));
+      int countInsertedSoFar = 0;
+      for (int i = imin(this.lines.maxLength() - 1, originalLinesLength + countToInsert - 1); i >= 0; i--) {
+        InsertGroup? group = nextToInsert;
+        if (group != null && group.start > originalLineIndex + countInsertedSoFar) {
+          // Insert extra lines here, adjusting i as needed
+          for (int nextI = group.newLines.length - 1; nextI >= 0; nextI--) {
+            this.lines.set(i--, group.newLines[nextI]);
+          }
+          i++;
+
+          // Create insert events for later
+          insertEvents.push(new IInsertEvent(originalLineIndex + 1, group.newLines.length));
+
+          countInsertedSoFar += group.newLines.length;
+          nextToInsert = toInsert.get(++nextToInsertIndex);
+        } else {
+          this.lines.set(i, originalLines.get(originalLineIndex--));
+        }
+      }
+
+      // Update markers
+      int insertCountEmitted = 0;
+      for (int i = insertEvents.length - 1; i >= 0; i--) {
+        insertEvents[i].index += insertCountEmitted;
+        this.lines.onInsertEmitter.fire(insertEvents[i]);
+        insertCountEmitted += insertEvents[i].amount;
+      }
+      int amountToTrim = imax(0, originalLinesLength + countToInsert - this.lines.maxLength());
+      if (amountToTrim > 0) {
+        this.lines.onTrimEmitter.fire(amountToTrim);
+      }
+    }
+  }
+
+  // Translates a buffer line to a string, with optional start and end columns. Wide characters
+  // count as two columns in the resulting string.
+  string translateBufferLineToString(int lineIndex, bool trimRight, int startCol = 0, int? endCol = null) {
+    BufferLine? line = this.lines.get(lineIndex);
+    if (line == null) {
+      return "";
+    }
+    return line.translateToString(trimRight, startCol, endCol);
+  }
+
+  WrappedRange getWrappedRangeForLine(int y) {
+    int first = y;
+    int last = y;
+    // Scan upwards for wrapped lines
+    while (first > 0 && this._line(first).isWrapped) {
+      first--;
+    }
+    // Scan downwards for wrapped lines
+    while (last + 1 < this.lines.length && this._line(last + 1).isWrapped) {
+      last++;
+    }
+    return new WrappedRange(first, last);
+  }
+
+  // Setup the tab stops, starting from `i` (default: reset all).
+  void setupTabStops(int? i = null) {
+    int start = 0;
+    if (i != null) {
+      start = i;
+      if (!(this.tabs.get(start) ?? false)) {
+        start = this.prevStop(start);
+      }
+    } else {
+      this.tabs = new Map();
+      start = 0;
+    }
+    int step = this._optionsService.rawOptions.tabStopWidth;
+    for (int k = start; k < this._cols; k += step) {
+      this.tabs.set(k, true);
+    }
+  }
+
+  // The previous tab stop from `x` (default: the cursor).
+  int prevStop(int? x = null) {
+    int p = x ?? this.x;
+    while (true) {
+      p--;
+      if ((this.tabs.get(p) ?? false) || p <= 0) {
+        break;
+      }
+    }
+    return this._clampCol(p);
+  }
+
+  // The next tab stop from `x` (default: the cursor).
+  int nextStop(int? x = null) {
+    int p = x ?? this.x;
+    while (true) {
+      p++;
+      if ((this.tabs.get(p) ?? false) || p >= this._cols) {
+        break;
+      }
+    }
+    return this._clampCol(p);
+  }
+
+  int _clampCol(int p) {
+    if (p >= this._cols) {
+      return this._cols - 1;
+    }
+    if (p < 0) {
+      return 0;
+    }
+    return p;
+  }
+
+  // Clears markers on single line.
+  void clearMarkers(int y) {
+    this._isClearing = true;
+    for (int i = 0; i < this.markers.length; i++) {
+      if (this.markers[i].line == y) {
+        this.markers[i].dispose();
+        this.markers.splice(i, 1);
+        i--;
+      }
+    }
+    this._isClearing = false;
+  }
+
+  // Clears markers on all lines
+  void clearAllMarkers() {
+    this._isClearing = true;
+    for (int i = 0; i < this.markers.length; i++) {
+      this.markers[i].dispose();
+    }
+    this.markers.length = 0;
+    this._isClearing = false;
+  }
+
+  Marker addMarker(int y) {
+    Marker marker = new Marker(y);
+    this.markers.push(marker);
+    marker.register(this.lines.onTrim((int amount) => {
+      marker.line -= amount;
+      // The marker should be disposed when the line is trimmed from the buffer
+      if (marker.line < 0) {
+        marker.dispose();
+      }
+    }));
+    marker.register(this.lines.onInsert((IInsertEvent event) => {
+      if (marker.line >= event.index) {
+        marker.line += event.amount;
+      }
+    }));
+    marker.register(this.lines.onDelete((IDeleteEvent event) => {
+      // Delete the marker if it's within the range
+      if (marker.line >= event.index && marker.line < event.index + event.amount) {
+        marker.dispose();
+      }
+      // Shift the marker if it's after the deleted range
+      if (marker.line > event.index) {
+        marker.line -= event.amount;
+      }
+    }));
+    marker.register(marker.onDispose(() => this._removeMarker(marker)));
+    return marker;
+  }
+
+  void _removeMarker(Marker marker) {
+    if (!this._isClearing) {
+      int idx = this.markers.indexOf(marker);
+      // upstream splices at indexOf, which is -1 (the last element) when absent
+      if (idx == -1) {
+        idx = this.markers.length - 1;
+      }
+      if (idx >= 0) {
+        this.markers.splice(idx, 1);
+      }
+    }
+  }
+}

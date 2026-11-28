@@ -1,0 +1,119 @@
+// Port of src/common/buffer/BufferSet.ts. logService is dropped.
+// Getters as methods: active(), normal(), alt().
+import { Disposable, MutableDisposable } from "../Lifecycle";
+import { Emitter } from "../Event";
+import { IDisposable } from "../Lifecycle";
+import { AttributeData } from "./AttributeData";
+import { Buffer } from "./Buffer";
+import { OptionsService } from "../services/OptionsService";
+import { BufferService } from "../services/BufferService";
+
+export class BufferActivateEvent {
+  Buffer activeBuffer;
+  Buffer inactiveBuffer;
+  init(Buffer activeBuffer, Buffer inactiveBuffer) {
+    this.activeBuffer = activeBuffer;
+    this.inactiveBuffer = inactiveBuffer;
+  }
+}
+
+// The set of two buffers used by terminals (normal and alt).
+export class BufferSet extends Disposable {
+  Buffer _normal;
+  Buffer _alt;
+  Buffer _activeBuffer;
+  MutableDisposable _normalBuffer;
+  MutableDisposable _altBuffer;
+  Emitter<BufferActivateEvent> _onBufferActivate;
+  func(func(BufferActivateEvent)->void)->IDisposable onBufferActivate;
+  OptionsService _optionsService;
+  BufferService _bufferService;
+
+  init(OptionsService optionsService, BufferService bufferService) {
+    super();
+    this._optionsService = optionsService;
+    this._bufferService = bufferService;
+    this._normalBuffer = new MutableDisposable();
+    this._register(this._normalBuffer);
+    this._altBuffer = new MutableDisposable();
+    this._register(this._altBuffer);
+    this._onBufferActivate = new Emitter();
+    this._register(this._onBufferActivate);
+    this.onBufferActivate = this._onBufferActivate.event;
+    this._normal = new Buffer(true, optionsService, bufferService);
+    this._alt = this._normal;
+    this._activeBuffer = this._normal;
+    this.reset();
+    this._register(optionsService.onSpecificOptionChange("scrollback", (JsValue v) => this.resize(this._bufferService.cols, this._bufferService.rows)));
+    this._register(optionsService.onSpecificOptionChange("tabStopWidth", (JsValue v) => this.setupTabStops()));
+  }
+
+  void reset() {
+    this._normal = new Buffer(true, this._optionsService, this._bufferService);
+    this._normalBuffer.setValue(this._normal);
+    this._normal.fillViewportRows();
+
+    // The alt buffer should never have scrollback.
+    // See http://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-The-Alternate-Screen-Buffer
+    this._alt = new Buffer(false, this._optionsService, this._bufferService);
+    this._altBuffer.setValue(this._alt);
+    this._activeBuffer = this._normal;
+    this._onBufferActivate.fire(new BufferActivateEvent(this._normal, this._alt));
+
+    this.setupTabStops();
+  }
+
+  Buffer alt() {
+    return this._alt;
+  }
+
+  Buffer active() {
+    return this._activeBuffer;
+  }
+
+  Buffer normal() {
+    return this._normal;
+  }
+
+  // Sets the normal Buffer of the BufferSet as its currently active Buffer
+  void activateNormalBuffer() {
+    if (this._activeBuffer == this._normal) {
+      return;
+    }
+    this._normal.x = this._alt.x;
+    this._normal.y = this._alt.y;
+    // The alt buffer should always be cleared when we switch to the normal buffer. This frees up
+    // memory since the alt buffer should always be new when activated.
+    this._alt.clearAllMarkers();
+    this._alt.clear();
+    this._activeBuffer = this._normal;
+    this._onBufferActivate.fire(new BufferActivateEvent(this._normal, this._alt));
+  }
+
+  // Sets the alt Buffer of the BufferSet as its currently active Buffer
+  void activateAltBuffer(AttributeData? fillAttr = null) {
+    if (this._activeBuffer == this._alt) {
+      return;
+    }
+    // Since the alt buffer is always cleared when the normal buffer is activated, we want to fill
+    // it when switching to it.
+    this._alt.fillViewportRows(fillAttr);
+    this._alt.x = this._normal.x;
+    this._alt.y = this._normal.y;
+    this._activeBuffer = this._alt;
+    this._onBufferActivate.fire(new BufferActivateEvent(this._alt, this._normal));
+  }
+
+  // Resizes both normal and alt buffers, adjusting their data accordingly.
+  void resize(int newCols, int newRows) {
+    this._normal.resize(newCols, newRows);
+    this._alt.resize(newCols, newRows);
+    this.setupTabStops(newCols);
+  }
+
+  // Setup the tab stops.
+  void setupTabStops(int? i = null) {
+    this._normal.setupTabStops(i);
+    this._alt.setupTabStops(i);
+  }
+}

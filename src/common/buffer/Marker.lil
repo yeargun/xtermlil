@@ -1,0 +1,44 @@
+// Port of src/common/buffer/Marker.ts. `id` is a method (`id()`); `line` and `isDisposed` are fields.
+import { IDisposable, disposeAll } from "../Lifecycle";
+import { VoidEmitter } from "../Event";
+
+int Marker_nextId = 1;
+
+export class Marker extends IDisposable {
+  bool isDisposed = false;
+  IDisposable[] _disposables = [];
+  int _id;
+  VoidEmitter _onDispose;
+  func(func()->void)->IDisposable onDispose;
+  int line;
+
+  init(int line) {
+    super();
+    this._id = Marker_nextId++;
+    this._onDispose = new VoidEmitter();
+    this.register(this._onDispose);
+    this.onDispose = this._onDispose.event;
+    this.line = line;
+  }
+
+  int id() {
+    return this._id;
+  }
+
+  override void dispose() {
+    if (this.isDisposed) {
+      return;
+    }
+    this.isDisposed = true;
+    this.line = -1;
+    // Emit before disposing such that dispose listeners get a chance to react
+    this._onDispose.fire();
+    disposeAll(this._disposables);
+    this._disposables.length = 0;
+  }
+
+  IDisposable register(IDisposable disposable) {
+    this._disposables.push(disposable);
+    return disposable;
+  }
+}

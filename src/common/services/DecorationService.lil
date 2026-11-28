@@ -1,0 +1,516 @@
+// Port of src/common/services/DecorationService.ts.
+// IDecorationOptions / IDecorationOverviewRulerOptions (public API interfaces) are small classes
+// here; string unions ('bottom' | 'top', 'left' | 'center' | 'right' | 'full') are strings.
+// HTMLElement is a host value (JsValue).
+// Getters as methods: DecorationService.decorations() (an array snapshot, upstream an iterator),
+// Decoration.backgroundColorRGB(), Decoration.foregroundColorRGB().
+// Map/Set iteration does not exist in the language: the line index keeps its keys in an array
+// beside the map (LineBuckets), and the decoration set is an insertion-ordered array.
+import { CircularList, IInsertEvent, IDeleteEvent } from "../CircularList";
+import { MicrotaskTimer } from "../Async";
+import { IColor, css_toColor } from "../Color";
+import { Disposable, DisposableStore, IDisposable, MutableDisposable, toDisposable } from "../Lifecycle";
+import { Emitter, VoidEmitter } from "../Event";
+import { SortedList } from "../SortedList";
+import { Marker } from "../buffer/Marker";
+import { BufferService } from "./BufferService";
+import { LogService } from "./LogService";
+
+export class IDecorationOverviewRulerOptions {
+  string color;
+  string? position = null;
+  init(string color, string? position = null) {
+    this.color = color;
+    this.position = position;
+  }
+}
+
+export class IDecorationOptions {
+  Marker marker;
+  string? anchor = null;
+  int? x = null;
+  int? width = null;
+  int? height = null;
+  string? backgroundColor = null;
+  string? foregroundColor = null;
+  string? layer = null;
+  IDecorationOverviewRulerOptions? overviewRulerOptions = null;
+  init(Marker marker) {
+    this.marker = marker;
+  }
+}
+
+// Map<number, Decoration[]> whose keys can be iterated in insertion order.
+class LineBuckets {
+  Map<int, Decoration[]> map = new Map();
+  int[] keys = [];
+  Decoration[]? get(int line) {
+    return this.map.get(line);
+  }
+  void set(int line, Decoration[] bucket) {
+    if (!this.map.has(line)) {
+      this.keys.push(line);
+    }
+    this.map.set(line, bucket);
+  }
+  void delete(int line) {
+    if (this.map.has(line)) {
+      this.map.delete(line);
+      int i = this.keys.indexOf(line);
+      if (i != -1) {
+        this.keys.splice(i, 1);
+      }
+    }
+  }
+  void clear() {
+    this.map.clear();
+    this.keys = [];
+  }
+  int size() {
+    return this.keys.length;
+  }
+  Decoration[] bucketAt(int line) {
+    Decoration[]? b = this.map.get(line);
+    if (b == null) {
+      return [];
+    }
+    return b;
+  }
+}
+
+export class DecorationService extends Disposable {
+  // A list of all decorations, sorted by the marker's line value. This relies on the fact that
+  // while marker line values do change, they should all change by the same amount so this should
+  // never become out of order.
+  SortedList<Decoration> _decorations;
+
+  DecorationLineCache _lineCache;
+
+  Emitter<Decoration> _onDecorationRegistered;
+  func(func(Decoration)->void)->IDisposable onDecorationRegistered;
+  Emitter<Decoration> _onDecorationRemoved;
+  func(func(Decoration)->void)->IDisposable onDecorationRemoved;
+
+  LogService _logService;
+  BufferService _bufferService;
+
+  init(LogService logService, BufferService bufferService) {
+    super();
+    this._lineCache = new DecorationLineCache();
+    this._register(this._lineCache);
+    this._onDecorationRegistered = new Emitter();
+    this._register(this._onDecorationRegistered);
+    this.onDecorationRegistered = this._onDecorationRegistered.event;
+    this._onDecorationRemoved = new Emitter();
+    this._register(this._onDecorationRemoved);
+    this.onDecorationRemoved = this._onDecorationRemoved.event;
+    this._logService = logService;
+    this._bufferService = bufferService;
+
+    this._decorations = new SortedList((Decoration e) => e.marker.line);
+
+    this._register(toDisposable(() => this.reset()));
+    this._register(onEventIgnoringPayload(this._bufferService.buffers.onBufferActivate, () => {
+      this._lineCache.attachToBufferLines(this._bufferService.buffer().lines);
+    }));
+    this._lineCache.attachToBufferLines(this._bufferService.buffer().lines);
+  }
+
+  Decoration[] decorations() {
+    return this._decorations.values();
+  }
+
+  Decoration? registerDecoration(IDecorationOptions options) {
+    if (options.marker.isDisposed) {
+      return null;
+    }
+    Decoration decoration = new Decoration(options);
+    IDisposable markerDispose = decoration.marker.onDispose(() => decoration.dispose());
+    IDisposable? listener = null;
+    listener = decoration.onDispose(() => {
+      IDisposable? l = listener;
+      if (l != null) {
+        l.dispose();
+      }
+      if (this._decorations.delete(decoration)) {
+        this._lineCache.remove(decoration);
+        this._onDecorationRemoved.fire(decoration);
+      }
+      markerDispose.dispose();
+    });
+    this._decorations.insert(decoration);
+    this._lineCache.add(decoration);
+    this._onDecorationRegistered.fire(decoration);
+    return decoration;
+  }
+
+  void reset() {
+    for (Decoration d of this._decorations.values()) {
+      d.dispose();
+    }
+    this._decorations.clear();
+    this._lineCache.clear();
+  }
+
+  // `layer` has no default (upstream: optional): a default parameter on a generator method crashes
+  // the compiler ("invalid generator parameter region"); pass null.
+  generator Decoration getDecorationsAtCell(int x, int line, string? layer) {
+    Decoration[]? bucket = this._lineCache.getDecorationsOnLine(line);
+    if (bucket == null) {
+      return;
+    }
+    for (Decoration d of bucket) {
+      if (decorationAtCell(d, x, layer)) {
+        yield d;
+      }
+    }
+  }
+
+  void forEachDecorationAtCell(int x, int line, string? layer, func(Decoration)->void callback) {
+    Decoration[]? bucket = this._lineCache.getDecorationsOnLine(line);
+    if (bucket == null) {
+      return;
+    }
+    for (Decoration d of bucket) {
+      if (decorationAtCell(d, x, layer)) {
+        callback(d);
+      }
+    }
+  }
+}
+
+// Subscribes without naming the event's payload type (BufferSet's activate event).
+IDisposable onEventIgnoringPayload<T>(func(func(T)->void)->IDisposable event, func()->void listener) {
+  return event((T e) => listener());
+}
+
+// The shared cell test of getDecorationsAtCell / forEachDecorationAtCell
+// (upstream's $xmin/$xmax work variables become locals).
+bool decorationAtCell(Decoration d, int x, string? layer) {
+  int? ox = d.options.x;
+  int xmin = if (ox != null) { ox } else { 0 };
+  int? ow = d.options.width;
+  int xmax = xmin + (if (ow != null) { ow } else { 1 });
+  if (x < xmin || x >= xmax) {
+    return false;
+  }
+  if (layer == null || layer == "") {
+    return true;
+  }
+  string? ol = d.options.layer;
+  string dl = if (ol != null) { ol } else { "bottom" };
+  return dl == layer;
+}
+
+// Per-logical-line index of decorations for fast cell lookup.
+//
+// Keys are marker.line coordinates (logical buffer lines), not CircularList ring slots.
+// Multi-line decorations appear in every line bucket they span. The index is kept aligned
+// with marker.line updates via buffer line trim/insert/delete events.
+export class DecorationLineCache extends Disposable {
+  LineBuckets _decorationsByLine = new LineBuckets();
+  // upstream Set<IInternalDecoration>: insertion-ordered array + membership set
+  Decoration[] _decorations = [];
+  Set<Decoration> _decorationSet = new Set();
+  MutableDisposable _bufferLineListeners;
+  MicrotaskTimer _lineIndexSyncTimer;
+  (func()->void)[] _lineIndexSyncCallbacks = [];
+
+  init() {
+    super();
+    this._bufferLineListeners = new MutableDisposable();
+    this._register(this._bufferLineListeners);
+    this._lineIndexSyncTimer = new MicrotaskTimer();
+    this._register(this._lineIndexSyncTimer);
+  }
+
+  void clear() {
+    this._lineIndexSyncCallbacks = [];
+    this._lineIndexSyncTimer.cancel();
+    this._decorationsByLine.clear();
+    this._decorations = [];
+    this._decorationSet.clear();
+  }
+
+  void add(Decoration decoration) {
+    if (!this._decorationSet.has(decoration)) {
+      this._decorationSet.add(decoration);
+      this._decorations.push(decoration);
+    }
+    this._addToLineBuckets(decoration);
+  }
+
+  void remove(Decoration decoration) {
+    if (this._decorationSet.has(decoration)) {
+      this._decorationSet.delete(decoration);
+      int i = this._decorations.indexOf(decoration);
+      if (i != -1) {
+        this._decorations.splice(i, 1);
+      }
+    }
+    this._removeFromLineBuckets(decoration);
+  }
+
+  Decoration[]? getDecorationsOnLine(int line) {
+    return this._decorationsByLine.get(line);
+  }
+
+  void attachToBufferLines<T>(CircularList<T> lines) {
+    DisposableStore store = new DisposableStore();
+    this._bufferLineListeners.setValue(store);
+    store.add(lines.onTrim((int amount) => this._handleBufferLinesTrim(amount)));
+    store.add(lines.onInsert((IInsertEvent event) => this._handleBufferLinesInsert(event)));
+    store.add(lines.onDelete((IDeleteEvent event) => this._handleBufferLinesDelete(event)));
+  }
+
+  int _getDecorationHeight(Decoration decoration) {
+    int? h = decoration.options.height;
+    return if (h != null) { h } else { 1 };
+  }
+
+  void _addToLineBuckets(Decoration decoration) {
+    int start = decoration.marker.line;
+    if (start < 0) {
+      return;
+    }
+    decoration._indexedStartLine = start;
+    int height = this._getDecorationHeight(decoration);
+    for (int line = start; line < start + height; line++) {
+      Decoration[]? existing = this._decorationsByLine.get(line);
+      Decoration[] bucket = [];
+      if (existing != null) {
+        bucket = existing;
+      } else {
+        this._decorationsByLine.set(line, bucket);
+      }
+      bucket.push(decoration);
+    }
+  }
+
+  void _removeFromLineBuckets(Decoration decoration) {
+    int start = decoration._indexedStartLine;
+    int height = this._getDecorationHeight(decoration);
+    for (int line = start; line < start + height; line++) {
+      Decoration[]? found = this._decorationsByLine.get(line);
+      if (found != null) {
+        Decoration[] bucket = found;
+        int index = bucket.indexOf(decoration);
+        if (index != -1) {
+          bucket.splice(index, 1);
+        }
+        if (bucket.length == 0) {
+          this._decorationsByLine.delete(line);
+        }
+      }
+    }
+  }
+
+  void _reindexDecoration(Decoration decoration) {
+    this._removeFromLineBuckets(decoration);
+    if (!decoration.marker.isDisposed && decoration.marker.line >= 0) {
+      this._addToLineBuckets(decoration);
+    }
+  }
+
+  // Re-index after marker line updates (buffer listeners may run before markers).
+  void _scheduleLineIndexSync(func()->void callback) {
+    this._lineIndexSyncCallbacks.push(callback);
+    this._lineIndexSyncTimer.set(() => {
+      (func()->void)[] callbacks = this._lineIndexSyncCallbacks;
+      this._lineIndexSyncCallbacks = [];
+      for (func()->void cb of callbacks) {
+        cb();
+      }
+    });
+  }
+
+  // Replaces the line index with newMap (upstream: clear + set every entry).
+  void _replaceLineIndex(LineBuckets newMap) {
+    this._decorationsByLine.clear();
+    for (int line of newMap.keys) {
+      this._decorationsByLine.set(line, newMap.bucketAt(line));
+    }
+  }
+
+  void _handleBufferLinesTrim(int amount) {
+    if (amount <= 0 || this._decorationsByLine.size() == 0) {
+      return;
+    }
+    LineBuckets newMap = new LineBuckets();
+    for (int line of this._decorationsByLine.keys.slice(0)) {
+      int newLine = line - amount;
+      if (newLine < 0) {
+        continue;
+      }
+      this._mergeLineBucket(newMap, newLine, this._decorationsByLine.bucketAt(line));
+    }
+    this._replaceLineIndex(newMap);
+    for (Decoration d of this._decorations) {
+      if (!d.marker.isDisposed) {
+        d._indexedStartLine -= amount;
+      }
+    }
+  }
+
+  void _handleBufferLinesInsert(IInsertEvent event) {
+    this._scheduleLineIndexSync(() => this._applyBufferLinesInsert(event));
+  }
+
+  void _handleBufferLinesDelete(IDeleteEvent event) {
+    this._scheduleLineIndexSync(() => this._applyBufferLinesDelete(event));
+  }
+
+  void _mergeLineBucket(LineBuckets newMap, int line, Decoration[] bucket) {
+    Decoration[]? existing = newMap.get(line);
+    if (existing != null) {
+      for (int i = 0; i < bucket.length; i++) {
+        existing.push(bucket[i]);
+      }
+    } else {
+      newMap.set(line, bucket.slice(0));
+    }
+  }
+
+  // Shift indexed line keys and sync start lines. O(unique indexed lines), not O(decoration count).
+  // Decorations that span the insert point are re-indexed individually (rare vs single-line hits).
+  void _applyBufferLinesInsert(IInsertEvent event) {
+    int index = event.index;
+    int amount = event.amount;
+    Decoration[] spanCrossers = [];
+    for (Decoration d of this._decorations) {
+      if (d.marker.isDisposed) {
+        continue;
+      }
+      int start = d._indexedStartLine;
+      if (start < index && start + this._getDecorationHeight(d) > index) {
+        spanCrossers.push(d);
+        this._removeFromLineBuckets(d);
+      }
+    }
+    LineBuckets newMap = new LineBuckets();
+    for (int line of this._decorationsByLine.keys.slice(0)) {
+      int newLine = if (line >= index) { line + amount } else { line };
+      this._mergeLineBucket(newMap, newLine, this._decorationsByLine.bucketAt(line));
+    }
+    this._replaceLineIndex(newMap);
+    for (Decoration d of this._decorations) {
+      if (d.marker.isDisposed) {
+        continue;
+      }
+      if (d._indexedStartLine >= index) {
+        d._indexedStartLine = d.marker.line;
+      }
+    }
+    for (Decoration d of spanCrossers) {
+      this._addToLineBuckets(d);
+    }
+  }
+
+  // Drop deleted line keys, shift keys below, sync start lines. Full re-index only when a
+  // multi-line decoration spans across the deleted range but survives.
+  void _applyBufferLinesDelete(IDeleteEvent event) {
+    int deleteEnd = event.index + event.amount;
+    LineBuckets newMap = new LineBuckets();
+    for (int line of this._decorationsByLine.keys.slice(0)) {
+      if (line >= event.index && line < deleteEnd) {
+        continue;
+      }
+      int newLine = if (line >= deleteEnd) { line - event.amount } else { line };
+      this._mergeLineBucket(newMap, newLine, this._decorationsByLine.bucketAt(line));
+    }
+    this._replaceLineIndex(newMap);
+    Decoration[] toReindex = [];
+    for (Decoration d of this._decorations) {
+      if (d.marker.isDisposed) {
+        continue;
+      }
+      int start = d._indexedStartLine;
+      int height = this._getDecorationHeight(d);
+      if (start >= deleteEnd) {
+        d._indexedStartLine = d.marker.line;
+      } else if (start < event.index && start + height > deleteEnd) {
+        toReindex.push(d);
+      }
+    }
+    for (Decoration d of toReindex) {
+      this._reindexDecoration(d);
+    }
+  }
+}
+
+// IInternalDecoration's implementation.
+export class Decoration extends DisposableStore {
+  IDecorationOptions options;
+  Marker marker;
+  JsValue element = undefined;
+
+  // Start line used for line-index removal when marker.line is cleared on dispose.
+  int _indexedStartLine;
+
+  Emitter<JsValue> onRenderEmitter;
+  func(func(JsValue)->void)->IDisposable onRender;
+  VoidEmitter _onDispose;
+  func(func()->void)->IDisposable onDispose;
+
+  // upstream: null (not computed) | undefined | IColor; `_cachedBgSet` stands for "not null".
+  bool _cachedBgSet = false;
+  IColor? _cachedBg = null;
+  bool _cachedFgSet = false;
+  IColor? _cachedFg = null;
+
+  init(IDecorationOptions options) {
+    super();
+    this.options = options;
+    this.onRenderEmitter = new Emitter();
+    this.add(this.onRenderEmitter);
+    this.onRender = this.onRenderEmitter.event;
+    this._onDispose = new VoidEmitter();
+    this.add(this._onDispose);
+    this.onDispose = this._onDispose.event;
+    this.marker = options.marker;
+    this._indexedStartLine = options.marker.line;
+    IDecorationOverviewRulerOptions? ruler = this.options.overviewRulerOptions;
+    if (ruler != null) {
+      string? pos = ruler.position;
+      if (pos == null || pos == "") {
+        ruler.position = "full";
+      }
+    }
+  }
+
+  IColor? backgroundColorRGB() {
+    if (!this._cachedBgSet) {
+      this._cachedBgSet = true;
+      string? bg = this.options.backgroundColor;
+      if (bg != null && bg != "") {
+        this._cachedBg = css_toColor(bg);
+      } else {
+        this._cachedBg = null;
+      }
+    }
+    return this._cachedBg;
+  }
+
+  IColor? foregroundColorRGB() {
+    if (!this._cachedFgSet) {
+      this._cachedFgSet = true;
+      string? fg = this.options.foregroundColor;
+      if (fg != null && fg != "") {
+        this._cachedFg = css_toColor(fg);
+      } else {
+        this._cachedFg = null;
+      }
+    }
+    return this._cachedFg;
+  }
+
+  override void dispose() {
+    this._onDispose.fire();
+    // super.dispose() (DisposableStore.dispose inlined: the language has no super method calls)
+    if (this._isDisposed) {
+      return;
+    }
+    this._isDisposed = true;
+    this.clear();
+  }
+}

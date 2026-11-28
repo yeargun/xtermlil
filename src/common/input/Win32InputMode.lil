@@ -1,0 +1,261 @@
+// Port of src/common/input/Win32InputMode.ts: Win32 input mode.
+// @see https://github.com/microsoft/terminal/blob/main/doc/specs/%234999%20-%20Improved%20keyboard%20handling%20in%20Conpty.md
+//
+// Format: CSI Vk ; Sc ; Uc ; Kd ; Cs ; Rc _
+//   Vk: Virtual key code (decimal)
+//   Sc: Scan code (decimal)
+//   Uc: Unicode character (decimal codepoint, 0 if none)
+//   Kd: Key down (1) or up (0)
+//   Cs: Control key state (modifier flags)
+//   Rc: Repeat count (usually 1)
+//
+// Win32InputMode.evaluateKeyboardEvent takes the DOM KeyboardEvent as JsValue (reads key, code,
+// keyCode, shiftKey, altKey, ctrlKey, metaKey) and returns a KeyboardResult (./Keyboard).
+import { C0 } from "../data/EscapeSequences";
+import { KeyboardResult, KeyboardResultType } from "./Keyboard";
+import { charFromCode } from "../Host";
+
+extern float parseInt(string s, int radix);
+
+// Win32 control key state flags (from Windows API).
+export shape Win32ControlKeyStateT {
+  data int RIGHT_ALT_PRESSED;
+  data int LEFT_ALT_PRESSED;
+  data int RIGHT_CTRL_PRESSED;
+  data int LEFT_CTRL_PRESSED;
+  data int SHIFT_PRESSED;
+  data int NUMLOCK_ON;
+  data int SCROLLLOCK_ON;
+  data int CAPSLOCK_ON;
+  data int ENHANCED_KEY;
+}
+export const Win32ControlKeyStateT Win32ControlKeyState = Win32ControlKeyStateT{
+  RIGHT_ALT_PRESSED: 1,
+  LEFT_ALT_PRESSED: 2,
+  RIGHT_CTRL_PRESSED: 4,
+  LEFT_CTRL_PRESSED: 8,
+  SHIFT_PRESSED: 16,
+  NUMLOCK_ON: 32,
+  SCROLLLOCK_ON: 64,
+  CAPSLOCK_ON: 128,
+  ENHANCED_KEY: 256
+};
+
+// Fills `m` from "Name=hex Name=hex ..." (values in hex, as upstream writes them).
+void _fill(Map<string, int> m, string spec) {
+  string[] parts = spec.split(" ");
+  for (int i = 0; i < parts.length; i++) {
+    string p = parts[i];
+    if (p.length == 0) {
+      continue;
+    }
+    int eq = p.indexOf("=");
+    m.set(p.slice(0, eq), parseInt(p.slice(eq + 1), 16).toInt());
+  }
+}
+
+int _codePointAt0(string s) {
+  return ((s as JsValue).codePointAt(0) as float).toInt();
+}
+
+// Win32 input mode handler. Lookup tables are only initialized when this class is instantiated.
+export class Win32InputMode {
+  // Browser KeyboardEvent.code -> Win32 virtual key codes.
+  // Based on https://docs.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes
+  Map<string, int> _codeToVk = new Map();
+  // Browser KeyboardEvent.code -> approximate Win32 scan codes (standard US keyboard layout; scan
+  // codes can vary by keyboard layout).
+  Map<string, int> _codeToScancode = new Map();
+  // Codes that represent enhanced keys (extended keyboard keys).
+  Set<string> _enhancedKeyCodes = new Set();
+  // Special keys (ev.key values) -> Unicode control character codes: multi-character ev.key
+  // strings that produce control characters.
+  // @see https://docs.microsoft.com/en-us/windows/console/key-event-record-str
+  Map<string, int> _keyToControlChar = new Map();
+
+  init() {
+    Map<string, int> vk = this._codeToVk;
+    // Letters A-Z: 0x41-0x5A
+    for (int i = 0; i < 26; i++) {
+      vk.set("Key" + charFromCode(0x41 + i), 0x41 + i);
+    }
+    // Digits 0-9: 0x30-0x39
+    for (int i = 0; i <= 9; i++) {
+      vk.set("Digit" + i.toString(), 0x30 + i);
+    }
+    // Function keys F1-F24: 0x70-0x87
+    for (int i = 1; i <= 24; i++) {
+      vk.set("F" + i.toString(), 0x6F + i);
+    }
+    // Numpad 0-9: 0x60-0x69
+    for (int i = 0; i <= 9; i++) {
+      vk.set("Numpad" + i.toString(), 0x60 + i);
+    }
+    _fill(vk, "NumpadMultiply=6A NumpadAdd=6B NumpadSeparator=6C NumpadSubtract=6D NumpadDecimal=6E NumpadDivide=6F");
+    // NumpadEnter: same as Enter but with ENHANCED_KEY flag
+    _fill(vk, "NumpadEnter=0D NumLock=90");
+    // Navigation
+    _fill(vk, "ArrowUp=26 ArrowDown=28 ArrowLeft=25 ArrowRight=27 Home=24 End=23 PageUp=21 PageDown=22 Insert=2D Delete=2E");
+    // Modifiers
+    _fill(vk, "ShiftLeft=10 ShiftRight=10 ControlLeft=11 ControlRight=11 AltLeft=12 AltRight=12 MetaLeft=5B MetaRight=5C CapsLock=14 ScrollLock=91");
+    // Special keys
+    _fill(vk, "Escape=1B Enter=0D Tab=09 Space=20 Backspace=08 Pause=13 ContextMenu=5D PrintScreen=2C");
+    // OEM keys (US keyboard layout); IntlBackslash: non-US backslash
+    _fill(vk, "Semicolon=BA Equal=BB Comma=BC Minus=BD Period=BE Slash=BF Backquote=C0 BracketLeft=DB Backslash=DC BracketRight=DD Quote=DE IntlBackslash=E2");
+
+    Map<string, int> sc = this._codeToScancode;
+    // Letters (row by row)
+    _fill(sc, "KeyQ=10 KeyW=11 KeyE=12 KeyR=13 KeyT=14 KeyY=15 KeyU=16 KeyI=17 KeyO=18 KeyP=19");
+    _fill(sc, "KeyA=1E KeyS=1F KeyD=20 KeyF=21 KeyG=22 KeyH=23 KeyJ=24 KeyK=25 KeyL=26");
+    _fill(sc, "KeyZ=2C KeyX=2D KeyC=2E KeyV=2F KeyB=30 KeyN=31 KeyM=32");
+    // Digits
+    _fill(sc, "Digit1=02 Digit2=03 Digit3=04 Digit4=05 Digit5=06 Digit6=07 Digit7=08 Digit8=09 Digit9=0A Digit0=0B");
+    // Function keys
+    _fill(sc, "F1=3B F2=3C F3=3D F4=3E F5=3F F6=40 F7=41 F8=42 F9=43 F10=44 F11=57 F12=58");
+    // Numpad
+    _fill(sc, "Numpad0=52 Numpad1=4F Numpad2=50 Numpad3=51 Numpad4=4B Numpad5=4C Numpad6=4D Numpad7=47 Numpad8=48 Numpad9=49");
+    _fill(sc, "NumpadMultiply=37 NumpadAdd=4E NumpadSubtract=4A NumpadDecimal=53 NumpadDivide=35 NumpadEnter=1C NumLock=45");
+    // Navigation (extended keys)
+    _fill(sc, "ArrowUp=48 ArrowDown=50 ArrowLeft=4B ArrowRight=4D Home=47 End=4F PageUp=49 PageDown=51 Insert=52 Delete=53");
+    // Modifiers
+    _fill(sc, "ShiftLeft=2A ShiftRight=36 ControlLeft=1D ControlRight=1D AltLeft=38 AltRight=38 CapsLock=3A ScrollLock=46");
+    // Special keys
+    _fill(sc, "Escape=01 Enter=1C Tab=0F Space=39 Backspace=0E Pause=45");
+    // OEM keys
+    _fill(sc, "Semicolon=27 Equal=0D Comma=33 Minus=0C Period=34 Slash=35 Backquote=29 BracketLeft=1A Backslash=2B BracketRight=1B Quote=28");
+
+    string[] enhanced = [
+      "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
+      "Home", "End", "PageUp", "PageDown", "Insert", "Delete",
+      "NumpadEnter", "NumpadDivide",
+      "ControlRight", "AltRight",
+      "PrintScreen", "Pause", "ContextMenu",
+      "MetaLeft", "MetaRight"
+    ];
+    for (int i = 0; i < enhanced.length; i++) {
+      this._enhancedKeyCodes.add(enhanced[i]);
+    }
+
+    // Carriage return, backspace, horizontal tab, escape
+    _fill(this._keyToControlChar, "Enter=0D Backspace=08 Tab=09 Escape=1B");
+  }
+
+  // Get the Win32 virtual key code for a keyboard event.
+  int _getVirtualKeyCode(string code, JsValue keyCode) {
+    int? vk = this._codeToVk.get(code);
+    if (vk != null) {
+      return vk;
+    }
+    // Fall back to keyCode for unmapped keys
+    if (keyCode.truthy()) {
+      return (keyCode as float).toInt();
+    }
+    return 0;
+  }
+
+  // Get the Win32 scan code for a keyboard event: 0 if unknown (scan codes vary by hardware).
+  int _getScanCode(string code) {
+    int? sc = this._codeToScancode.get(code);
+    if (sc != null) {
+      return sc;
+    }
+    return 0;
+  }
+
+  // Get the unicode character for a keyboard event: 0 for non-character keys.
+  int _getUnicodeChar(string key, bool ctrlKey, bool altKey, bool metaKey) {
+    // Special keys that produce control characters; Ctrl modifies some of these:
+    // Ctrl+Enter=LF, Ctrl+Backspace=DEL
+    if (ctrlKey && !altKey && !metaKey) {
+      if (key == "Enter") {
+        return 0x0A; // Line feed (Ctrl+Enter)
+      }
+      if (key == "Backspace") {
+        return 0x7F; // DEL (Ctrl+Backspace)
+      }
+    }
+
+    // Special keys that always produce control characters
+    int? controlChar = this._keyToControlChar.get(key);
+    if (controlChar != null) {
+      return controlChar;
+    }
+
+    // Only single-character keys produce unicode output
+    if (key.length == 1) {
+      int codePoint = _codePointAt0(key);
+
+      // Ctrl+letter combinations produce control characters (0x01-0x1A)
+      if (ctrlKey && !altKey && !metaKey) {
+        if (codePoint >= 0x41 && codePoint <= 0x5A) { // A-Z
+          return codePoint - 0x40;
+        }
+        if (codePoint >= 0x61 && codePoint <= 0x7A) { // a-z
+          return codePoint - 0x60;
+        }
+      }
+
+      return codePoint;
+    }
+    return 0;
+  }
+
+  // Get the Win32 control key state flags.
+  int _getControlKeyState(string code, bool shiftKey, bool ctrlKey, bool altKey) {
+    int state = 0;
+
+    if (shiftKey) {
+      state = state | Win32ControlKeyState.SHIFT_PRESSED;
+    }
+
+    // Left/right for ctrl/alt can't be distinguished in standard browser events, so the generic
+    // (left) flags are used; the right-side flags when the code property tells.
+    if (ctrlKey) {
+      if (code == "ControlRight") {
+        state = state | Win32ControlKeyState.RIGHT_CTRL_PRESSED;
+      } else {
+        state = state | Win32ControlKeyState.LEFT_CTRL_PRESSED;
+      }
+    }
+
+    if (altKey) {
+      if (code == "AltRight") {
+        state = state | Win32ControlKeyState.RIGHT_ALT_PRESSED;
+      } else {
+        state = state | Win32ControlKeyState.LEFT_ALT_PRESSED;
+      }
+    }
+
+    // Enhanced key
+    if (this._enhancedKeyCodes.has(code)) {
+      state = state | Win32ControlKeyState.ENHANCED_KEY;
+    }
+
+    return state;
+  }
+
+  // Evaluate a keyboard event using Win32 input mode. `isKeyDown`: keydown (true) or keyup (false).
+  KeyboardResult evaluateKeyboardEvent(JsValue ev, bool isKeyDown) {
+    string key = if (ev["key"].truthy()) { ev["key"] as string } else { "" };
+    string code = if (ev["code"].truthy()) { ev["code"] as string } else { "" };
+    bool shiftKey = ev["shiftKey"].truthy();
+    bool altKey = ev["altKey"].truthy();
+    bool ctrlKey = ev["ctrlKey"].truthy();
+    bool metaKey = ev["metaKey"].truthy();
+
+    int vk = this._getVirtualKeyCode(code, ev["keyCode"]);
+    int sc = this._getScanCode(code);
+    int uc = this._getUnicodeChar(key, ctrlKey, altKey, metaKey);
+    int kd = if (isKeyDown) { 1 } else { 0 };
+    int cs = this._getControlKeyState(code, shiftKey, ctrlKey, altKey);
+    int rc = 1; // Repeat count, always 1 for now
+
+    // Format: CSI Vk ; Sc ; Uc ; Kd ; Cs ; Rc _
+    KeyboardResult result = new KeyboardResult();
+    result.type = KeyboardResultType.SEND_KEY;
+    result.cancel = true;
+    result.key = C0.ESC + "[" + vk.toString() + ";" + sc.toString() + ";" + uc.toString() + ";" +
+      kd.toString() + ";" + cs.toString() + ";" + rc.toString() + "_";
+    return result;
+  }
+}

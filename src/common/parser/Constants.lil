@@ -1,0 +1,108 @@
+// Port of src/common/parser/Constants.ts. `const enum`s are const shapes (reads fold to literals).
+
+export shape ParserStateT {
+  data int GROUND;
+  data int ESCAPE;
+  data int ESCAPE_INTERMEDIATE;
+  data int CSI_ENTRY;
+  data int CSI_PARAM;
+  data int CSI_INTERMEDIATE;
+  data int CSI_IGNORE;
+  data int SOS_PM_STRING;
+  data int OSC_STRING;
+  data int DCS_ENTRY;
+  data int DCS_PARAM;
+  data int DCS_IGNORE;
+  data int DCS_INTERMEDIATE;
+  data int DCS_PASSTHROUGH;
+  data int APC_ENTRY;
+  data int APC_INTERMEDIATE;
+  data int APC_PASSTHROUGH;
+  data int STATE_LENGTH;
+}
+/** Internal states of EscapeSequenceParser. */
+export const ParserStateT ParserState = ParserStateT{
+  GROUND: 0,
+  ESCAPE: 1,
+  ESCAPE_INTERMEDIATE: 2,
+  CSI_ENTRY: 3,
+  CSI_PARAM: 4,
+  CSI_INTERMEDIATE: 5,
+  CSI_IGNORE: 6,
+  SOS_PM_STRING: 7,
+  OSC_STRING: 8,
+  DCS_ENTRY: 9,
+  DCS_PARAM: 10,
+  DCS_IGNORE: 11,
+  DCS_INTERMEDIATE: 12,
+  DCS_PASSTHROUGH: 13,
+  APC_ENTRY: 14,
+  APC_INTERMEDIATE: 15,
+  APC_PASSTHROUGH: 16,
+  // Number of states, meaning LAST_STATE + 1.
+  STATE_LENGTH: 17
+};
+
+export shape ParserActionT {
+  data int IGNORE;
+  data int ERROR;
+  data int PRINT;
+  data int EXECUTE;
+  data int OSC_START;
+  data int OSC_PUT;
+  data int OSC_END;
+  data int CSI_DISPATCH;
+  data int PARAM;
+  data int COLLECT;
+  data int ESC_DISPATCH;
+  data int CLEAR;
+  data int DCS_HOOK;
+  data int DCS_PUT;
+  data int DCS_UNHOOK;
+  data int APC_START;
+  data int APC_PUT;
+  data int APC_END;
+}
+/** Internal actions of EscapeSequenceParser. */
+export const ParserActionT ParserAction = ParserActionT{
+  IGNORE: 0,
+  ERROR: 1,
+  PRINT: 2,
+  EXECUTE: 3,
+  OSC_START: 4,
+  OSC_PUT: 5,
+  OSC_END: 6,
+  CSI_DISPATCH: 7,
+  PARAM: 8,
+  COLLECT: 9,
+  ESC_DISPATCH: 10,
+  CLEAR: 11,
+  DCS_HOOK: 12,
+  DCS_PUT: 13,
+  DCS_UNHOOK: 14,
+  APC_START: 15,
+  APC_PUT: 16,
+  APC_END: 17
+};
+
+export shape OscStateT {
+  data int START;
+  data int ID;
+  data int PAYLOAD;
+  data int ABORT;
+}
+/** Internal states of OscParser. */
+export const OscStateT OscState = OscStateT{
+  START: 0,
+  ID: 1,
+  PAYLOAD: 2,
+  ABORT: 3
+};
+
+export shape ParserConstantsT {
+  data int PAYLOAD_LIMIT;
+}
+// payload limit for OSC and DCS
+export const ParserConstantsT ParserConstants = ParserConstantsT{
+  PAYLOAD_LIMIT: 10000000
+};

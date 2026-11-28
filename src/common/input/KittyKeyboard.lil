@@ -1,0 +1,481 @@
+// Port of src/common/input/KittyKeyboard.ts: Kitty keyboard protocol.
+// @see https://sw.kovidgoyal.net/kitty/keyboard-protocol/
+//
+// KittyKeyboard.evaluate takes the DOM KeyboardEvent as JsValue (reads key, code, shiftKey, altKey,
+// ctrlKey, metaKey) and returns a KeyboardResult (./Keyboard). Upstream's static
+// `KittyKeyboard.shouldUseProtocol` is `KittyKeyboard_shouldUseProtocol`.
+import { C0 } from "../data/EscapeSequences";
+import { KeyboardResult } from "./Keyboard";
+
+extern float parseInt(string s, int radix);
+
+// Kitty keyboard protocol enhancement flags (bitfield).
+export shape KittyKeyboardFlagsT {
+  data int NONE;
+  // Disambiguate escape codes - fixes ambiguous legacy encodings
+  data int DISAMBIGUATE_ESCAPE_CODES;
+  // Report event types - press/repeat/release
+  data int REPORT_EVENT_TYPES;
+  // Report alternate keys - shifted key and base layout key
+  data int REPORT_ALTERNATE_KEYS;
+  // Report all keys as escape codes - text-producing keys as CSI u
+  data int REPORT_ALL_KEYS_AS_ESCAPE_CODES;
+  // Report associated text - includes text codepoints in escape code
+  data int REPORT_ASSOCIATED_TEXT;
+}
+export const KittyKeyboardFlagsT KittyKeyboardFlags = KittyKeyboardFlagsT{
+  NONE: 0,
+  DISAMBIGUATE_ESCAPE_CODES: 1,
+  REPORT_EVENT_TYPES: 2,
+  REPORT_ALTERNATE_KEYS: 4,
+  REPORT_ALL_KEYS_AS_ESCAPE_CODES: 8,
+  REPORT_ASSOCIATED_TEXT: 16
+};
+
+// Kitty keyboard event types.
+export shape KittyKeyboardEventTypeT {
+  data int PRESS;
+  data int REPEAT;
+  data int RELEASE;
+}
+export const KittyKeyboardEventTypeT KittyKeyboardEventType = KittyKeyboardEventTypeT{
+  PRESS: 1,
+  REPEAT: 2,
+  RELEASE: 3
+};
+
+// Kitty modifier bits (different from xterm modifier encoding). Value sent = 1 + modifier_bits
+export shape KittyKeyboardModifiersT {
+  data int SHIFT;
+  data int ALT;
+  data int CTRL;
+  data int SUPER;
+  data int HYPER;
+  data int META;
+  data int CAPS_LOCK;
+  data int NUM_LOCK;
+}
+export const KittyKeyboardModifiersT KittyKeyboardModifiers = KittyKeyboardModifiersT{
+  SHIFT: 1,
+  ALT: 2,
+  CTRL: 4,
+  SUPER: 8,
+  HYPER: 16,
+  META: 32,
+  CAPS_LOCK: 64,
+  NUM_LOCK: 128
+};
+
+// The event fields this module reads, typed once per evaluate.
+class _Ev {
+  string key;
+  string code;
+  bool shiftKey;
+  bool altKey;
+  bool ctrlKey;
+  bool metaKey;
+
+  init(JsValue ev) {
+    this.key = _str(ev["key"]);
+    this.code = _str(ev["code"]);
+    this.shiftKey = ev["shiftKey"].truthy();
+    this.altKey = ev["altKey"].truthy();
+    this.ctrlKey = ev["ctrlKey"].truthy();
+    this.metaKey = ev["metaKey"].truthy();
+  }
+}
+
+string _str(JsValue v) {
+  if (v.truthy()) {
+    return v as string;
+  }
+  return "";
+}
+
+int _codePointAt0(string s) {
+  return ((s as JsValue).codePointAt(0) as float).toInt();
+}
+
+export bool KittyKeyboard_shouldUseProtocol(int flags) {
+  return flags > 0;
+}
+
+// Kitty keyboard protocol handler: all key code mappings and encoding logic.
+export class KittyKeyboard {
+  // Functional key codes: keys that don't produce text have specific unicode codepoint mappings.
+  Map<string, int> _functionalKeyCodes = new Map();
+  // Keys that use CSI ~ encoding with a number parameter.
+  Map<string, int> _csiTildeKeys = new Map();
+  // Keys that use CSI letter encoding (arrows, Home, End).
+  Map<string, string> _csiLetterKeys = new Map();
+  // Function keys F1-F4 use SS3 encoding without modifiers.
+  Map<string, string> _ss3FunctionKeys = new Map();
+
+  init() {
+    Map<string, int> f = this._functionalKeyCodes;
+    f.set("Escape", 27);
+    f.set("Enter", 13);
+    f.set("Tab", 9);
+    f.set("Backspace", 127);
+    f.set("CapsLock", 57358);
+    f.set("ScrollLock", 57359);
+    f.set("NumLock", 57360);
+    f.set("PrintScreen", 57361);
+    f.set("Pause", 57362);
+    f.set("ContextMenu", 57363);
+    // F13-F25 (F1-F12 use legacy encoding)
+    for (int i = 13; i <= 25; i++) {
+      f.set("F" + i.toString(), 57376 + i - 13);
+    }
+    // Keypad keys
+    for (int i = 0; i <= 9; i++) {
+      f.set("KP_" + i.toString(), 57399 + i);
+    }
+    f.set("KP_Decimal", 57409);
+    f.set("KP_Divide", 57410);
+    f.set("KP_Multiply", 57411);
+    f.set("KP_Subtract", 57412);
+    f.set("KP_Add", 57413);
+    f.set("KP_Enter", 57414);
+    f.set("KP_Equal", 57415);
+    // Modifier keys
+    f.set("ShiftLeft", 57441);
+    f.set("ShiftRight", 57447);
+    f.set("ControlLeft", 57442);
+    f.set("ControlRight", 57448);
+    f.set("AltLeft", 57443);
+    f.set("AltRight", 57449);
+    f.set("MetaLeft", 57444);
+    f.set("MetaRight", 57450);
+    // Media keys
+    f.set("MediaPlayPause", 57430);
+    f.set("MediaStop", 57432);
+    f.set("MediaTrackNext", 57435);
+    f.set("MediaTrackPrevious", 57436);
+    f.set("AudioVolumeDown", 57438);
+    f.set("AudioVolumeUp", 57439);
+    f.set("AudioVolumeMute", 57440);
+
+    Map<string, int> t = this._csiTildeKeys;
+    t.set("Insert", 2);
+    t.set("Delete", 3);
+    t.set("PageUp", 5);
+    t.set("PageDown", 6);
+    t.set("F5", 15);
+    t.set("F6", 17);
+    t.set("F7", 18);
+    t.set("F8", 19);
+    t.set("F9", 20);
+    t.set("F10", 21);
+    t.set("F11", 23);
+    t.set("F12", 24);
+
+    Map<string, string> l = this._csiLetterKeys;
+    l.set("ArrowUp", "A");
+    l.set("ArrowDown", "B");
+    l.set("ArrowRight", "C");
+    l.set("ArrowLeft", "D");
+    l.set("Home", "H");
+    l.set("End", "F");
+
+    Map<string, string> s = this._ss3FunctionKeys;
+    s.set("F1", "P");
+    s.set("F2", "Q");
+    s.set("F3", "R");
+    s.set("F4", "S");
+  }
+
+  // Map browser key codes to Kitty numpad codes.
+  int? _getNumpadKeyCode(_Ev ev) {
+    if (ev.code.startsWith("Numpad")) {
+      string suffix = ev.code.slice(6);
+      if (suffix >= "0" && suffix <= "9") {
+        return 57399 + parseInt(suffix, 10).toInt();
+      }
+      return match (suffix) {
+        "Decimal" => 57409,
+        "Divide" => 57410,
+        "Multiply" => 57411,
+        "Subtract" => 57412,
+        "Add" => 57413,
+        "Enter" => 57414,
+        "Equal" => 57415,
+        _ => null
+      };
+    }
+    return null;
+  }
+
+  // Get modifier key code from code property.
+  int? _getModifierKeyCode(_Ev ev) {
+    return match (ev.code) {
+      "ShiftLeft" => 57441,
+      "ShiftRight" => 57447,
+      "ControlLeft" => 57442,
+      "ControlRight" => 57448,
+      "AltLeft" => 57443,
+      "AltRight" => 57449,
+      "MetaLeft" => 57444,
+      "MetaRight" => 57450,
+      _ => null
+    };
+  }
+
+  // Encode modifiers for Kitty protocol: 1 + modifier bits, or 0 if no modifiers.
+  int _encodeModifiers(_Ev ev) {
+    int mods = 0;
+    if (ev.shiftKey) {
+      mods = mods | KittyKeyboardModifiers.SHIFT;
+    }
+    if (ev.altKey) {
+      mods = mods | KittyKeyboardModifiers.ALT;
+    }
+    if (ev.ctrlKey) {
+      mods = mods | KittyKeyboardModifiers.CTRL;
+    }
+    if (ev.metaKey) {
+      mods = mods | KittyKeyboardModifiers.SUPER;
+    }
+    return if (mods > 0) { mods + 1 } else { 0 };
+  }
+
+  // Get the unicode key code for a keyboard event: the lowercase codepoint for letters; for
+  // shifted keys, the code property gives the base key.
+  int? _getKeyCode(_Ev ev, bool macOptionAsAlt) {
+    int? numpadCode = this._getNumpadKeyCode(ev);
+    if (numpadCode != null) {
+      return numpadCode;
+    }
+
+    int? modifierCode = this._getModifierKeyCode(ev);
+    if (modifierCode != null) {
+      return modifierCode;
+    }
+
+    int? funcCode = this._functionalKeyCodes.get(ev.key);
+    if (funcCode != null) {
+      return funcCode;
+    }
+
+    if ((ev.shiftKey || (macOptionAsAlt && ev.altKey)) && ev.code.length > 0) {
+      if (ev.code.startsWith("Digit") && ev.code.length == 6) {
+        string digit = ev.code.charAt(5);
+        if (digit >= "0" && digit <= "9") {
+          return digit.charCodeAt(0);
+        }
+      }
+      if (ev.code.startsWith("Key") && ev.code.length == 4) {
+        string letter = ev.code.charAt(3).toLowerCase();
+        return letter.charCodeAt(0);
+      }
+    }
+
+    if (ev.key.length == 1) {
+      int code = _codePointAt0(ev.key);
+      if (code >= 65 && code <= 90) {
+        return code + 32;
+      }
+      return code;
+    }
+
+    return null;
+  }
+
+  // Check if a key is a modifier key.
+  bool _isModifierKey(_Ev ev) {
+    return ev.key == "Shift" || ev.key == "Control" || ev.key == "Alt" || ev.key == "Meta";
+  }
+
+  // Check if a key is a lock key (CapsLock/NumLock/ScrollLock). Kitty's reference implementation
+  // classifies these as modifier keys for the purpose of suppressing press events
+  // (kitty/keys.c `is_modifier_key()`), and its test suite asserts that a CapsLock press with no
+  // protocol flags produces empty output.
+  bool _isLockKey(_Ev ev) {
+    return ev.key == "CapsLock" || ev.key == "NumLock" || ev.key == "ScrollLock";
+  }
+
+  // `modifiers > 0 ? modifiers : '1'`
+  string _modParam(int modifiers) {
+    return if (modifiers > 0) { modifiers.toString() } else { "1" };
+  }
+
+  // Build CSI letter sequence for arrow keys, Home, End. Format: CSI [1;mod] letter
+  string _buildCsiLetterSequence(string letter, int modifiers, int eventType, bool reportEventTypes) {
+    bool needsEventType = reportEventTypes && eventType != KittyKeyboardEventType.PRESS;
+    if (modifiers > 0 || needsEventType) {
+      string seq = C0.ESC + "[1;" + this._modParam(modifiers);
+      if (needsEventType) {
+        seq = seq + ":" + eventType.toString();
+      }
+      return seq + letter;
+    }
+    return C0.ESC + "[" + letter;
+  }
+
+  // Build SS3 sequence for F1-F4. Without modifiers: SS3 letter; with modifiers: CSI 1;mod letter
+  string _buildSs3Sequence(string letter, int modifiers, int eventType, bool reportEventTypes) {
+    bool needsEventType = reportEventTypes && eventType != KittyKeyboardEventType.PRESS;
+    if (modifiers > 0 || needsEventType) {
+      string seq = C0.ESC + "[1;" + this._modParam(modifiers);
+      if (needsEventType) {
+        seq = seq + ":" + eventType.toString();
+      }
+      return seq + letter;
+    }
+    return C0.ESC + "O" + letter;
+  }
+
+  // Build CSI ~ sequence for Insert, Delete, PageUp/Down, F5-F12. Format: CSI number [;mod[:event]] ~
+  string _buildCsiTildeSequence(int num, int modifiers, int eventType, bool reportEventTypes) {
+    bool needsEventType = reportEventTypes && eventType != KittyKeyboardEventType.PRESS;
+    string seq = C0.ESC + "[" + num.toString();
+    if (modifiers > 0 || needsEventType) {
+      seq = seq + ";" + this._modParam(modifiers);
+      if (needsEventType) {
+        seq = seq + ":" + eventType.toString();
+      }
+    }
+    return seq + "~";
+  }
+
+  // Build CSI u sequence. Format: CSI keycode[:shifted[:base]] [;mod[:event][;text]] u
+  string _buildCsiUSequence(_Ev ev, int keyCode, int modifiers, int eventType, int flags, bool isFunc, bool isMod) {
+    bool reportEventTypes = (flags & KittyKeyboardFlags.REPORT_EVENT_TYPES) != 0;
+    bool reportAlternateKeys = (flags & KittyKeyboardFlags.REPORT_ALTERNATE_KEYS) != 0;
+
+    string seq = C0.ESC + "[" + keyCode.toString();
+
+    if (reportAlternateKeys && ev.shiftKey && ev.key.length == 1 && !isFunc && !isMod) {
+      seq = seq + ":" + _codePointAt0(ev.key).toString();
+    }
+
+    bool reportAssociatedText = (flags & KittyKeyboardFlags.REPORT_ASSOCIATED_TEXT) != 0 &&
+      eventType != KittyKeyboardEventType.RELEASE &&
+      ev.key.length == 1 &&
+      !isFunc &&
+      !isMod &&
+      !ev.ctrlKey;
+    int? textCode = if (reportAssociatedText) { _codePointAt0(ev.key) } else { null };
+
+    bool needsEventType = reportEventTypes &&
+      eventType != KittyKeyboardEventType.PRESS &&
+      (eventType == KittyKeyboardEventType.RELEASE || textCode == null);
+
+    if (modifiers > 0 || needsEventType || textCode != null) {
+      seq = seq + ";";
+      if (modifiers > 0) {
+        seq = seq + modifiers.toString();
+      } else if (needsEventType) {
+        seq = seq + "1";
+      }
+      if (needsEventType) {
+        seq = seq + ":" + eventType.toString();
+      }
+    }
+
+    if (textCode != null) {
+      seq = seq + ";" + textCode.toString();
+    }
+
+    return seq + "u";
+  }
+
+  // Evaluate a keyboard event using the Kitty keyboard protocol.
+  // `flags`: the active enhancement flags; `eventType`: press, repeat, release;
+  // `macOptionAsAlt`: when true, macOS Option-composed ev.key values are unwound via ev.code.
+  KeyboardResult evaluate(JsValue event, int flags, int eventType = 1, bool macOptionAsAlt = false) {
+    KeyboardResult result = new KeyboardResult();
+    _Ev ev = new _Ev(event);
+
+    int modifiers = this._encodeModifiers(ev);
+    bool isMod = this._isModifierKey(ev);
+    bool reportEventTypes = (flags & KittyKeyboardFlags.REPORT_EVENT_TYPES) != 0;
+    bool reportAllKeys = (flags & KittyKeyboardFlags.REPORT_ALL_KEYS_AS_ESCAPE_CODES) != 0;
+
+    if (!reportEventTypes && eventType == KittyKeyboardEventType.RELEASE) {
+      return result;
+    }
+
+    if (isMod && !reportAllKeys) {
+      return result;
+    }
+
+    // Spec "Report all keys as escape codes": "Additionally, with this mode, events for pressing
+    // modifier keys are reported." Without this mode, modifier-key press events are suppressed;
+    // Kitty's is_modifier_key() treats CapsLock/NumLock/ScrollLock as modifier keys for this rule.
+    if (this._isLockKey(ev) && !reportAllKeys) {
+      return result;
+    }
+
+    string? csiLetter = this._csiLetterKeys.get(ev.key);
+    if (csiLetter != null) {
+      result.key = this._buildCsiLetterSequence(csiLetter, modifiers, eventType, reportEventTypes);
+      result.cancel = true;
+      return result;
+    }
+
+    string? ss3Letter = this._ss3FunctionKeys.get(ev.key);
+    if (ss3Letter != null) {
+      result.key = this._buildSs3Sequence(ss3Letter, modifiers, eventType, reportEventTypes);
+      result.cancel = true;
+      return result;
+    }
+
+    int? tildeCode = this._csiTildeKeys.get(ev.key);
+    if (tildeCode != null) {
+      result.key = this._buildCsiTildeSequence(tildeCode, modifiers, eventType, reportEventTypes);
+      result.cancel = true;
+      return result;
+    }
+
+    int? maybeKeyCode = this._getKeyCode(ev, macOptionAsAlt);
+    if (maybeKeyCode == null) {
+      return result;
+    }
+    int keyCode = maybeKeyCode;
+
+    // Special handling for Enter/Tab/Backspace.
+    bool specialKey = keyCode == 13 || keyCode == 9 || keyCode == 127;
+
+    // Per spec, Enter/Tab/Backspace will not have release events unless "Report all keys as escape
+    // codes" is also set.
+    if (specialKey && eventType == KittyKeyboardEventType.RELEASE && !reportAllKeys) {
+      return result;
+    }
+
+    bool isFunc = this._functionalKeyCodes.has(ev.key) || this._getNumpadKeyCode(ev) != null;
+
+    bool disambiguate = (flags & KittyKeyboardFlags.DISAMBIGUATE_ESCAPE_CODES) != 0;
+    bool useCsiU = reportAllKeys ||
+      (reportEventTypes && eventType == KittyKeyboardEventType.RELEASE) ||
+      // Enabling REPORT_EVENT_TYPES without DISAMBIGUATE_ESCAPE_CODES doesn't really make sense, so
+      // REPORT_EVENT_TYPES implies DISAMBIGUATE_ESCAPE_CODES here.
+      // See: https://github.com/kovidgoyal/kitty/issues/9999
+      ((disambiguate || reportEventTypes) &&
+        (
+          // Per spec, Enter/Tab/Backspace "still generate the same bytes as in legacy mode" and
+          // space is a text-generating key, so these skip the isFunc fast-path and only get CSI u
+          // when modifiers are present.
+          (isFunc && !specialKey) ||
+          (modifiers > 0 && ev.key.length != 1) ||
+          modifiers - 1 > KittyKeyboardModifiers.SHIFT
+        ));
+
+    if (useCsiU) {
+      result.key = this._buildCsiUSequence(ev, keyCode, modifiers, eventType, flags, isFunc, isMod);
+      result.cancel = true;
+    } else {
+      if (keyCode == 13) {
+        result.key = "\r";
+      } else if (keyCode == 9) {
+        result.key = "\t";
+      } else if (keyCode == 127) {
+        result.key = "\x7f";
+      } else if (ev.key.length == 1 && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+        result.key = ev.key;
+      }
+    }
+
+    return result;
+  }
+}

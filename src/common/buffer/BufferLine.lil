@@ -1,0 +1,551 @@
+// Port of src/common/buffer/BufferLine.ts.
+//
+// Buffer memory layout (3 x uint32 per cell, as upstream):
+// [0]: content `uint32_t` - wcwidth(2) comb(1) codepoint(21)
+// [1]: fg      `uint32_t` - flags(8) r(8) g(8) b(8)
+// [2]: bg      `uint32_t` - flags(8) r(8) g(8) b(8)
+//
+// Differences from upstream:
+// - `isWrapped` is a plain field (upstream: `_isWrapped` field + `isWrapped` getter); write it
+//   directly or through Buffer.setWrapped.
+// - `_buffer` is the view over the whole backing store (upstream reads `_data.buffer.byteLength`
+//   and re-views `_data.buffer`; the language types `.buffer` as a union that the typed-array
+//   constructor does not accept). `_data` is always a prefix view of `_buffer`.
+// - The sparse maps are `Map<int, ...>`. Their keys are always < length, so a shrink deletes
+//   keys [cols, length) instead of walking Object.keys.
+import { AttributeData, ExtendedAttrs } from "./AttributeData";
+import { CellData } from "./CellData";
+import { CharData } from "./Types";
+import { Attributes, BgFlags, Content, WHITESPACE_CELL_CHAR } from "./Constants";
+import { stringFromCodePoint } from "../input/TextDecoder";
+
+// Constants.CELL_INDICIES / CLEANUP_THRESHOLD
+const int CELL_INDICIES = 3;
+const int CLEANUP_THRESHOLD = 2;
+// Cell member indices
+const int CELL_CONTENT = 0;
+const int CELL_FG = 1;
+const int CELL_BG = 2;
+
+// Upstream freezes it; treat as read-only.
+export AttributeData DEFAULT_ATTR_DATA = new AttributeData();
+
+// Work variables to avoid garbage collection
+CellData $workCell = new CellData();
+ExtendedAttrs $extended = new ExtendedAttrs();
+
+CellData _newNullCell() {
+  CellData c = new CellData();
+  c.setFromCharData(new CharData(0, "", 1, 0));
+  return c;
+}
+
+export class BufferLine {
+  Uint32Array _buffer;
+  Uint32Array _data;
+  // Sparse cache; only read when `IS_COMBINED_MASK` is set in `_data`.
+  Map<int, string> _combined = new Map();
+  // Sparse cache; only read when `HAS_EXTENDED` is set in `_data`.
+  Map<int, ExtendedAttrs> _extendedAttrs = new Map();
+  int length;
+  bool isWrapped;
+
+  // line text cache
+  bool _cacheValid = false;
+  string _cache = "";
+  bool _cacheTrimmed = false;
+
+  init(int cols, CellData? fillCellData = null, bool isWrapped = false) {
+    this._data = new Uint32Array(cols * CELL_INDICIES);
+    this._buffer = this._data;
+    CellData cell = fillCellData ?? _newNullCell();
+    for (int i = 0; i < cols; ++i) {
+      this.setCell(i, cell);
+    }
+    this.length = cols;
+    this.isWrapped = isWrapped;
+  }
+
+  // Get cell data CharData. @deprecated
+  CharData get(int index) {
+    int content = this._data[index * CELL_INDICIES + CELL_CONTENT];
+    int cp = content & Content.CODEPOINT_MASK;
+    int fg = this._data[index * CELL_INDICIES + CELL_FG];
+    if ((content & Content.IS_COMBINED_MASK) != 0) {
+      string comb = this._combined.get(index) ?? "";
+      return new CharData(fg, comb, content >> Content.WIDTH_SHIFT, comb.charCodeAt(comb.length - 1) | 0);
+    }
+    string chars = if (cp != 0) { stringFromCodePoint(cp) } else { "" };
+    return new CharData(fg, chars, content >> Content.WIDTH_SHIFT, cp);
+  }
+
+  // Set cell data from CharData. @deprecated
+  void set(int index, CharData value) {
+    this._cacheValid = false;
+    this._data[index * CELL_INDICIES + CELL_FG] = value.attr;
+    if (value.chars.length > 1) {
+      this._combined.set(index, value.chars);
+      this._data[index * CELL_INDICIES + CELL_CONTENT] = index | Content.IS_COMBINED_MASK | (value.width << Content.WIDTH_SHIFT);
+    } else {
+      this._data[index * CELL_INDICIES + CELL_CONTENT] = (value.chars.charCodeAt(0) | 0) | (value.width << Content.WIDTH_SHIFT);
+    }
+  }
+
+  // primitive getters; use these when only one value is needed, otherwise use `loadCell`
+  int getWidth(int index) {
+    return this._data[index * CELL_INDICIES + CELL_CONTENT] >> Content.WIDTH_SHIFT;
+  }
+
+  int hasWidth(int index) {
+    return this._data[index * CELL_INDICIES + CELL_CONTENT] & Content.WIDTH_MASK;
+  }
+
+  int getFg(int index) {
+    return this._data[index * CELL_INDICIES + CELL_FG];
+  }
+
+  int getBg(int index) {
+    return this._data[index * CELL_INDICIES + CELL_BG];
+  }
+
+  int hasContent(int index) {
+    return this._data[index * CELL_INDICIES + CELL_CONTENT] & Content.HAS_CONTENT_MASK;
+  }
+
+  int getCodePoint(int index) {
+    int content = this._data[index * CELL_INDICIES + CELL_CONTENT];
+    if ((content & Content.IS_COMBINED_MASK) != 0) {
+      string comb = this._combined.get(index) ?? "";
+      return comb.charCodeAt(comb.length - 1) | 0;
+    }
+    return content & Content.CODEPOINT_MASK;
+  }
+
+  int isCombined(int index) {
+    return this._data[index * CELL_INDICIES + CELL_CONTENT] & Content.IS_COMBINED_MASK;
+  }
+
+  string getString(int index) {
+    int content = this._data[index * CELL_INDICIES + CELL_CONTENT];
+    if ((content & Content.IS_COMBINED_MASK) != 0) {
+      return this._combined.get(index) ?? "";
+    }
+    if ((content & Content.CODEPOINT_MASK) != 0) {
+      return stringFromCodePoint(content & Content.CODEPOINT_MASK);
+    }
+    // return empty string for empty cells
+    return "";
+  }
+
+  int isProtected(int index) {
+    return this._data[index * CELL_INDICIES + CELL_BG] & BgFlags.PROTECTED;
+  }
+
+  // Load data at `index` into `cell`.
+  CellData loadCell(int index, CellData cell) {
+    int startIndex = index * CELL_INDICIES;
+    cell.content = this._data[startIndex + CELL_CONTENT];
+    cell.fg = this._data[startIndex + CELL_FG];
+    cell.bg = this._data[startIndex + CELL_BG];
+    if ((cell.content & Content.IS_COMBINED_MASK) != 0) {
+      cell.combinedData = this._combined.get(index) ?? "";
+    } else {
+      cell.combinedData = "";
+    }
+    cell.extended = this.getExtended(index);
+    return cell;
+  }
+
+  // Convenience wrapper around loadCell, used by public API.
+  CellData? getCell(int x, CellData? cell = null) {
+    if (x < 0 || x >= this.length) {
+      return null;
+    }
+    if (cell != null) {
+      this.loadCell(x, cell);
+      return cell;
+    }
+    return this.loadCell(x, new CellData());
+  }
+
+  ExtendedAttrs getExtended(int index) {
+    if ((this._data[index * CELL_INDICIES + CELL_BG] & BgFlags.HAS_EXTENDED) != 0) {
+      ExtendedAttrs? e = this._extendedAttrs.get(index);
+      if (e != null) {
+        return e;
+      }
+    }
+    // Do not mutate cell.extended in place: it may still reference this line's map entry from a
+    // prior loadCell into a reused CellData. Reset the shared blueprint instead.
+    $extended._ext = 0;
+    $extended._urlId = 0;
+    $extended.payload = undefined;
+    return $extended;
+  }
+
+  // Set data at `index` to `cell`.
+  void setCell(int index, CellData cell) {
+    this._cacheValid = false;
+    if ((cell.content & Content.IS_COMBINED_MASK) != 0) {
+      this._combined.set(index, cell.combinedData);
+    }
+    if ((cell.bg & BgFlags.HAS_EXTENDED) != 0) {
+      this._extendedAttrs.set(index, cell.extended);
+    }
+    int i = index * CELL_INDICIES;
+    this._data[i + CELL_CONTENT] = cell.content;
+    this._data[i + CELL_FG] = cell.fg;
+    this._data[i + CELL_BG] = cell.bg;
+  }
+
+  // Set cell data from input handler (UTF32 codepoints).
+  void setCellFromCodepoint(int index, int codePoint, int width, AttributeData attrs) {
+    this._cacheValid = false;
+    if ((attrs.bg & BgFlags.HAS_EXTENDED) != 0) {
+      this._extendedAttrs.set(index, attrs.extended);
+    }
+    int idx = index * CELL_INDICIES;
+    this._data[idx + CELL_CONTENT] = codePoint | (width << Content.WIDTH_SHIFT);
+    this._data[idx + CELL_FG] = attrs.fg;
+    this._data[idx + CELL_BG] = attrs.bg;
+  }
+
+  // Add a codepoint to a cell from input handler (combining chars stack onto the leading char).
+  void addCodepointToCell(int index, int codePoint, int width) {
+    this._cacheValid = false;
+    int content = this._data[index * CELL_INDICIES + CELL_CONTENT];
+    if ((content & Content.IS_COMBINED_MASK) != 0) {
+      // we already have a combined string, simply add
+      this._combined.set(index, (this._combined.get(index) ?? "") + stringFromCodePoint(codePoint));
+    } else {
+      if ((content & Content.CODEPOINT_MASK) != 0) {
+        // move current leading char + new one into combined string, set combined flag
+        this._combined.set(index, stringFromCodePoint(content & Content.CODEPOINT_MASK) + stringFromCodePoint(codePoint));
+        content &= Content.CODEPOINT_MASK ^ -1; // set codepoint in buffer to 0
+        content |= Content.IS_COMBINED_MASK;
+      } else {
+        // should not happen - no data in the cell yet; set it with a width of 1
+        content = codePoint | (1 << Content.WIDTH_SHIFT);
+      }
+    }
+    if (width != 0) {
+      content &= Content.WIDTH_MASK ^ -1;
+      content |= width << Content.WIDTH_SHIFT;
+    }
+    this._data[index * CELL_INDICIES + CELL_CONTENT] = content;
+  }
+
+  void insertCells(int pos, int n, CellData fillCellData) {
+    this._cacheValid = false;
+    pos %= this.length;
+
+    // handle fullwidth at pos: reset cell one to the left if pos is second cell of a wide char
+    if (pos != 0 && this.getWidth(pos - 1) == 2) {
+      this.setCellFromCodepoint(pos - 1, 0, 1, fillCellData);
+    }
+
+    if (n < this.length - pos) {
+      for (int i = this.length - pos - n - 1; i >= 0; --i) {
+        this.setCell(pos + n + i, this.loadCell(pos + i, $workCell));
+      }
+      for (int i = 0; i < n; ++i) {
+        this.setCell(pos + i, fillCellData);
+      }
+    } else {
+      for (int i = pos; i < this.length; ++i) {
+        this.setCell(i, fillCellData);
+      }
+    }
+
+    // handle fullwidth at line end: reset last cell if it is first cell of a wide char
+    if (this.getWidth(this.length - 1) == 2) {
+      this.setCellFromCodepoint(this.length - 1, 0, 1, fillCellData);
+    }
+  }
+
+  void deleteCells(int pos, int n, CellData fillCellData) {
+    this._cacheValid = false;
+    pos %= this.length;
+    if (n < this.length - pos) {
+      for (int i = 0; i < this.length - pos - n; ++i) {
+        this.setCell(pos + i, this.loadCell(pos + n + i, $workCell));
+      }
+      for (int i = this.length - n; i < this.length; ++i) {
+        this.setCell(i, fillCellData);
+      }
+    } else {
+      for (int i = pos; i < this.length; ++i) {
+        this.setCell(i, fillCellData);
+      }
+    }
+
+    // handle fullwidth at pos:
+    // - reset pos-1 if wide char
+    // - reset pos if width==0 (previous second cell of a wide char)
+    if (pos != 0 && this.getWidth(pos - 1) == 2) {
+      this.setCellFromCodepoint(pos - 1, 0, 1, fillCellData);
+    }
+    if (this.getWidth(pos) == 0 && this.hasContent(pos) == 0) {
+      this.setCellFromCodepoint(pos, 0, 1, fillCellData);
+    }
+  }
+
+  void replaceCells(int start, int end, CellData fillCellData, bool respectProtect = false) {
+    this._cacheValid = false;
+    // full branching on respectProtect==true, hopefully getting fast JIT for standard case
+    if (respectProtect) {
+      if (start != 0 && this.getWidth(start - 1) == 2 && this.isProtected(start - 1) == 0) {
+        this.setCellFromCodepoint(start - 1, 0, 1, fillCellData);
+      }
+      if (end < this.length && this.getWidth(end - 1) == 2 && this.isProtected(end) == 0) {
+        this.setCellFromCodepoint(end, 0, 1, fillCellData);
+      }
+      while (start < end && start < this.length) {
+        if (this.isProtected(start) == 0) {
+          this.setCell(start, fillCellData);
+        }
+        start++;
+      }
+      return;
+    }
+
+    // handle fullwidth at start: reset cell one to the left if start is second cell of a wide char
+    if (start != 0 && this.getWidth(start - 1) == 2) {
+      this.setCellFromCodepoint(start - 1, 0, 1, fillCellData);
+    }
+    // handle fullwidth at last cell + 1: reset to empty cell if it is second part of a wide char
+    if (end < this.length && this.getWidth(end - 1) == 2) {
+      this.setCellFromCodepoint(end, 0, 1, fillCellData);
+    }
+
+    while (start < end && start < this.length) {
+      this.setCell(start++, fillCellData);
+    }
+  }
+
+  // Resize to `cols` filling excess cells with `fillCellData`. Returns whether a `cleanupMemory`
+  // call would free excess memory.
+  bool resize(int cols, CellData fillCellData) {
+    this._cacheValid = false;
+    if (cols == this.length) {
+      return this._data.length * CLEANUP_THRESHOLD < this._buffer.length;
+    }
+    int uint32Cells = cols * CELL_INDICIES;
+    if (cols > this.length) {
+      if (this._buffer.length >= uint32Cells) {
+        // optimization: avoid alloc and data copy if buffer has enough room
+        this._data = this._buffer.subarray(0, uint32Cells);
+      } else {
+        // slow path: new alloc and full data copy
+        Uint32Array data = new Uint32Array(uint32Cells);
+        data.set(this._data, 0);
+        this._data = data;
+        this._buffer = data;
+      }
+      for (int i = this.length; i < cols; ++i) {
+        this.setCell(i, fillCellData);
+      }
+    } else {
+      // optimization: just shrink the view on existing buffer
+      this._data = this._data.subarray(0, uint32Cells);
+      // Remove any cut off combined data and extended attributes
+      for (int key = cols; key < this.length; key++) {
+        this._combined.delete(key);
+        this._extendedAttrs.delete(key);
+      }
+      // handle fullwidth at line end: reset last cell if it is first cell of a wide char
+      if (cols != 0 && this.getWidth(cols - 1) == 2) {
+        this.setCellFromCodepoint(cols - 1, 0, 1, fillCellData);
+      }
+    }
+    this.length = cols;
+    return uint32Cells * CLEANUP_THRESHOLD < this._buffer.length;
+  }
+
+  // Cleanup underlying array buffer. Returns 0 or 1 indicating whether a cleanup happened.
+  int cleanupMemory() {
+    if (this._data.length * CLEANUP_THRESHOLD < this._buffer.length) {
+      Uint32Array data = this._data.slice(0);
+      this._data = data;
+      this._buffer = data;
+      return 1;
+    }
+    return 0;
+  }
+
+  // fill a line with fillCharData
+  void fill(CellData fillCellData, bool respectProtect = false) {
+    this._cacheValid = false;
+    if (respectProtect) {
+      for (int i = 0; i < this.length; ++i) {
+        if (this.isProtected(i) == 0) {
+          this.setCell(i, fillCellData);
+        }
+      }
+      return;
+    }
+    this._combined = new Map();
+    this._extendedAttrs = new Map();
+    for (int i = 0; i < this.length; ++i) {
+      this.setCell(i, fillCellData);
+    }
+  }
+
+  // alter to a full copy of line
+  void copyFrom(BufferLine line, bool blank = false) {
+    if (this.length != line.length) {
+      this._data = line._data.slice(0);
+      this._buffer = this._data;
+    } else {
+      // use high speed copy if lengths are equal
+      this._data.set(line._data, 0);
+    }
+    this.length = line.length;
+    if (blank) {
+      // a blank line may never hold combined or extended attrs
+      this._combined = new Map();
+      this._extendedAttrs = new Map();
+    } else {
+      this._copySparseMapsFrom(line);
+    }
+    this._cache = "";
+    this._cacheValid = false;
+    this.isWrapped = line.isWrapped;
+  }
+
+  // create a new clone
+  BufferLine clone(bool blank = false) {
+    BufferLine newLine = new BufferLine(0, null, false);
+    newLine._data = this._data.slice(0);
+    newLine._buffer = newLine._data;
+    newLine.length = this.length;
+    if (!blank) {
+      newLine._copySparseMapsFrom(this);
+    }
+    newLine.isWrapped = this.isWrapped;
+    return newLine;
+  }
+
+  int getTrimmedLength() {
+    Uint32Array data = this._data;
+    for (int i = this.length - 1; i >= 0; --i) {
+      int content = data[i * CELL_INDICIES + CELL_CONTENT];
+      if ((content & Content.HAS_CONTENT_MASK) != 0) {
+        return i + (content >> Content.WIDTH_SHIFT);
+      }
+    }
+    return 0;
+  }
+
+  int getNoBgTrimmedLength() {
+    Uint32Array data = this._data;
+    for (int i = this.length - 1; i >= 0; --i) {
+      int content = data[i * CELL_INDICIES + CELL_CONTENT];
+      if ((content & Content.HAS_CONTENT_MASK) != 0 || (data[i * CELL_INDICIES + CELL_BG] & Attributes.CM_MASK) != 0) {
+        return i + (content >> Content.WIDTH_SHIFT);
+      }
+    }
+    return 0;
+  }
+
+  void copyCellsFrom(BufferLine src, int srcCol, int destCol, int length, bool applyInReverse) {
+    this._cacheValid = false;
+    Uint32Array srcData = src._data;
+    Uint32Array data = this._data;
+    if (applyInReverse) {
+      for (int cell = length - 1; cell >= 0; cell--) {
+        int d = (destCol + cell) * CELL_INDICIES;
+        int s = (srcCol + cell) * CELL_INDICIES;
+        data[d] = srcData[s];
+        data[d + 1] = srcData[s + 1];
+        data[d + 2] = srcData[s + 2];
+        this._copyCellMapsFrom(src, srcCol + cell, destCol + cell);
+      }
+    } else {
+      for (int cell = 0; cell < length; cell++) {
+        int d = (destCol + cell) * CELL_INDICIES;
+        int s = (srcCol + cell) * CELL_INDICIES;
+        data[d] = srcData[s];
+        data[d + 1] = srcData[s + 1];
+        data[d + 2] = srcData[s + 2];
+        this._copyCellMapsFrom(src, srcCol + cell, destCol + cell);
+      }
+    }
+  }
+
+  // Translates the buffer line to a string. Caching only applies to canonical full-line requests
+  // (startCol 0, no endCol, no outColumns). `outColumns`, when given, is filled so that
+  // `result[i]` is displayed at column `outColumns[i]`, and `outColumns[result.length]` is the
+  // column following the string.
+  string translateToString(bool trimRight = false, int startCol = 0, int? endCol = null, int[]? outColumns = null) {
+    bool isCanonical = startCol == 0 && endCol == null && outColumns == null;
+    if (isCanonical && this._cacheValid && trimRight == this._cacheTrimmed) {
+      return this._cache;
+    }
+    int end = endCol ?? this.length;
+    if (trimRight) {
+      int trimmed = this.getTrimmedLength();
+      if (trimmed < end) {
+        end = trimmed;
+      }
+    }
+    if (outColumns != null) {
+      outColumns.length = 0;
+    }
+    Uint32Array data = this._data;
+    string[] cellContents = [];
+    while (startCol < end) {
+      int content = data[startCol * CELL_INDICIES + CELL_CONTENT];
+      int cp = content & Content.CODEPOINT_MASK;
+      string chars = if ((content & Content.IS_COMBINED_MASK) != 0) {
+        this._combined.get(startCol) ?? ""
+      } else {
+        if (cp != 0) { stringFromCodePoint(cp) } else { WHITESPACE_CELL_CHAR }
+      };
+      cellContents.push(chars);
+      if (outColumns != null) {
+        for (int i = 0; i < chars.length; ++i) {
+          outColumns.push(startCol);
+        }
+      }
+      int w = content >> Content.WIDTH_SHIFT;
+      startCol += if (w != 0) { w } else { 1 }; // always advance by at least 1
+    }
+    if (outColumns != null) {
+      outColumns.push(startCol);
+    }
+    string result = cellContents.join("");
+    if (isCanonical) {
+      this._cache = result;
+      this._cacheValid = true;
+      this._cacheTrimmed = trimRight;
+    }
+    return result;
+  }
+
+  // Copy sparse map entries for a single cell when `_data` flags require them.
+  void _copyCellMapsFrom(BufferLine src, int srcCol, int destCol) {
+    int srcStart = srcCol * CELL_INDICIES;
+    if ((src._data[srcStart + CELL_CONTENT] & Content.IS_COMBINED_MASK) != 0) {
+      string? c = src._combined.get(srcCol);
+      if (c != null) {
+        this._combined.set(destCol, c);
+      }
+    }
+    if ((src._data[srcStart + CELL_BG] & BgFlags.HAS_EXTENDED) != 0) {
+      ExtendedAttrs? e = src._extendedAttrs.get(srcCol);
+      if (e != null) {
+        this._extendedAttrs.set(destCol, e);
+      }
+    }
+  }
+
+  // Rebuild sparse maps from another line, keyed only by `_data` flags.
+  void _copySparseMapsFrom(BufferLine line) {
+    this._combined = new Map();
+    this._extendedAttrs = new Map();
+    for (int i = 0; i < line.length; i++) {
+      this._copyCellMapsFrom(line, i, i);
+    }
+  }
+}

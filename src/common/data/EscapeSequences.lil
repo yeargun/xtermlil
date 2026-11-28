@@ -1,0 +1,154 @@
+// Port of src/common/data/EscapeSequences.ts. Each TypeScript `const enum` of strings is a const shape:
+// `C0.ESC + "[A"` folds to a literal like upstream's inlined enum.
+
+export shape C0T {
+  data string NUL;
+  data string SOH;
+  data string STX;
+  data string ETX;
+  data string EOT;
+  data string ENQ;
+  data string ACK;
+  data string BEL;
+  data string BS;
+  data string HT;
+  data string LF;
+  data string VT;
+  data string FF;
+  data string CR;
+  data string SO;
+  data string SI;
+  data string DLE;
+  data string DC1;
+  data string DC2;
+  data string DC3;
+  data string DC4;
+  data string NAK;
+  data string SYN;
+  data string ETB;
+  data string CAN;
+  data string EM;
+  data string SUB;
+  data string ESC;
+  data string FS;
+  data string GS;
+  data string RS;
+  data string US;
+  data string SP;
+  data string DEL;
+}
+
+export const C0T C0 = C0T{
+  NUL: "\x00",
+  SOH: "\x01",
+  STX: "\x02",
+  ETX: "\x03",
+  EOT: "\x04",
+  ENQ: "\x05",
+  ACK: "\x06",
+  BEL: "\x07",
+  BS: "\x08",
+  HT: "\x09",
+  LF: "\x0a",
+  VT: "\x0b",
+  FF: "\x0c",
+  CR: "\x0d",
+  SO: "\x0e",
+  SI: "\x0f",
+  DLE: "\x10",
+  DC1: "\x11",
+  DC2: "\x12",
+  DC3: "\x13",
+  DC4: "\x14",
+  NAK: "\x15",
+  SYN: "\x16",
+  ETB: "\x17",
+  CAN: "\x18",
+  EM: "\x19",
+  SUB: "\x1a",
+  ESC: "\x1b",
+  FS: "\x1c",
+  GS: "\x1d",
+  RS: "\x1e",
+  US: "\x1f",
+  SP: "\x20",
+  DEL: "\x7f"
+};
+
+export shape C1T {
+  data string PAD;
+  data string HOP;
+  data string BPH;
+  data string NBH;
+  data string IND;
+  data string NEL;
+  data string SSA;
+  data string ESA;
+  data string HTS;
+  data string HTJ;
+  data string VTS;
+  data string PLD;
+  data string PLU;
+  data string RI;
+  data string SS2;
+  data string SS3;
+  data string DCS;
+  data string PU1;
+  data string PU2;
+  data string STS;
+  data string CCH;
+  data string MW;
+  data string SPA;
+  data string EPA;
+  data string SOS;
+  data string SGCI;
+  data string SCI;
+  data string CSI;
+  data string ST;
+  data string OSC;
+  data string PM;
+  data string APC;
+}
+
+export const C1T C1 = C1T{
+  PAD: "\x80",
+  HOP: "\x81",
+  BPH: "\x82",
+  NBH: "\x83",
+  IND: "\x84",
+  NEL: "\x85",
+  SSA: "\x86",
+  ESA: "\x87",
+  HTS: "\x88",
+  HTJ: "\x89",
+  VTS: "\x8a",
+  PLD: "\x8b",
+  PLU: "\x8c",
+  RI: "\x8d",
+  SS2: "\x8e",
+  SS3: "\x8f",
+  DCS: "\x90",
+  PU1: "\x91",
+  PU2: "\x92",
+  STS: "\x93",
+  CCH: "\x94",
+  MW: "\x95",
+  SPA: "\x96",
+  EPA: "\x97",
+  SOS: "\x98",
+  SGCI: "\x99",
+  SCI: "\x9a",
+  CSI: "\x9b",
+  ST: "\x9c",
+  OSC: "\x9d",
+  PM: "\x9e",
+  APC: "\x9f"
+};
+
+export shape C1ESCAPEDT {
+  data string ST;
+}
+
+export const C1ESCAPEDT C1ESCAPED = C1ESCAPEDT{
+  ST: "\x1b\\"
+};

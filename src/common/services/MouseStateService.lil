@@ -1,0 +1,319 @@
+// Port of src/common/services/MouseStateService.ts.
+// ICoreMouseEvent / ICoreMouseProtocol (upstream common/Types.ts) are small classes here; the
+// const enums CoreMouseButton / CoreMouseAction / CoreMouseEventType are const shapes.
+// CoreMouseEncoding is `func(ICoreMouseEvent)->string`. WheelEvent is a host value (JsValue).
+// Getters/setters as methods: activeProtocol()/setActiveProtocol(name),
+// activeEncoding()/setActiveEncoding(name), areMouseEventsActive(), isDefaultEncoding(),
+// isPixelEncoding().
+import { Disposable, IDisposable } from "../Lifecycle";
+import { Emitter } from "../Event";
+import { charFromCode, newError } from "../Host";
+
+export shape CoreMouseButtonT {
+  data int LEFT;
+  data int MIDDLE;
+  data int RIGHT;
+  data int NONE;
+  data int WHEEL;
+  // additional buttons 1..8 (untested upstream)
+  data int AUX1;
+  data int AUX2;
+  data int AUX3;
+  data int AUX4;
+  data int AUX5;
+  data int AUX6;
+  data int AUX7;
+  data int AUX8;
+}
+export const CoreMouseButtonT CoreMouseButton = CoreMouseButtonT{
+  LEFT: 0, MIDDLE: 1, RIGHT: 2, NONE: 3, WHEEL: 4,
+  AUX1: 8, AUX2: 9, AUX3: 10, AUX4: 11, AUX5: 12, AUX6: 13, AUX7: 14, AUX8: 15
+};
+
+export shape CoreMouseActionT {
+  data int UP;
+  data int DOWN;
+  data int LEFT;
+  data int RIGHT;
+  data int MOVE;
+}
+export const CoreMouseActionT CoreMouseAction = CoreMouseActionT{
+  UP: 0,     // buttons, wheel
+  DOWN: 1,   // buttons, wheel
+  LEFT: 2,   // wheel only
+  RIGHT: 3,  // wheel only
+  MOVE: 32   // buttons only
+};
+
+export shape CoreMouseEventTypeT {
+  data int NONE;
+  data int DOWN;
+  data int UP;
+  data int DRAG;
+  data int MOVE;
+  data int WHEEL;
+}
+export const CoreMouseEventTypeT CoreMouseEventType = CoreMouseEventTypeT{
+  NONE: 0,
+  DOWN: 1,   // any mousedown event
+  UP: 2,     // any mouseup event
+  DRAG: 4,   // any mousemove event while a button is held
+  MOVE: 8,   // any mousemove event without a button
+  WHEEL: 16  // any wheel event
+};
+
+// Interface for mouse events in the core.
+export class ICoreMouseEvent {
+  // column (zero based)
+  int col;
+  // row (zero based)
+  int row;
+  // xy pixel positions
+  int x;
+  int y;
+  int button;
+  int action;
+  // Modifier states (upstream optional; absent = false).
+  bool ctrl = false;
+  bool alt = false;
+  bool shift = false;
+  init(int col, int row, int x, int y, int button, int action, bool ctrl = false, bool alt = false, bool shift = false) {
+    this.col = col;
+    this.row = row;
+    this.x = x;
+    this.y = y;
+    this.button = button;
+    this.action = action;
+    this.ctrl = ctrl;
+    this.alt = alt;
+    this.shift = shift;
+  }
+}
+
+export class ICoreMouseProtocol {
+  int events;
+  func(ICoreMouseEvent)->bool restrict;
+  init(int events, func(ICoreMouseEvent)->bool restrict) {
+    this.events = events;
+    this.restrict = restrict;
+  }
+}
+
+// Supported default protocols, in upstream's key order.
+const string[] DEFAULT_PROTOCOL_NAMES = ["NONE", "X10", "VT200", "DRAG", "ANY"];
+
+ICoreMouseProtocol defaultProtocol(string name) {
+  if (name == "X10") {
+    // Events: mousedown. Modifiers: none
+    return new ICoreMouseProtocol(CoreMouseEventType.DOWN, (ICoreMouseEvent e) => {
+      // no wheel, no move, no up
+      if (e.button == CoreMouseButton.WHEEL || e.action != CoreMouseAction.DOWN) {
+        return false;
+      }
+      // no modifiers
+      e.ctrl = false;
+      e.alt = false;
+      e.shift = false;
+      return true;
+    });
+  }
+  if (name == "VT200") {
+    // Events: mousedown / mouseup / wheel. Modifiers: all
+    return new ICoreMouseProtocol(CoreMouseEventType.DOWN | CoreMouseEventType.UP | CoreMouseEventType.WHEEL, (ICoreMouseEvent e) => {
+      // no move
+      if (e.action == CoreMouseAction.MOVE) {
+        return false;
+      }
+      return true;
+    });
+  }
+  if (name == "DRAG") {
+    // Events: mousedown / mouseup / wheel / mousedrag. Modifiers: all
+    return new ICoreMouseProtocol(CoreMouseEventType.DOWN | CoreMouseEventType.UP | CoreMouseEventType.WHEEL | CoreMouseEventType.DRAG, (ICoreMouseEvent e) => {
+      // no move without button
+      if (e.action == CoreMouseAction.MOVE && e.button == CoreMouseButton.NONE) {
+        return false;
+      }
+      return true;
+    });
+  }
+  if (name == "ANY") {
+    // Events: all mouse related events. Modifiers: all
+    return new ICoreMouseProtocol(
+      CoreMouseEventType.DOWN | CoreMouseEventType.UP | CoreMouseEventType.WHEEL | CoreMouseEventType.DRAG | CoreMouseEventType.MOVE,
+      (ICoreMouseEvent e) => true);
+  }
+  // NONE. Events: none. Modifiers: none
+  return new ICoreMouseProtocol(CoreMouseEventType.NONE, (ICoreMouseEvent e) => false);
+}
+
+// Modifiers (const enum)
+const int MOD_SHIFT = 4;
+const int MOD_ALT = 8;
+const int MOD_CTRL = 16;
+
+// helper for default encoders to generate the event code.
+int eventCode(ICoreMouseEvent e, bool isSGR) {
+  int code = (if (e.ctrl) { MOD_CTRL } else { 0 }) | (if (e.shift) { MOD_SHIFT } else { 0 }) | (if (e.alt) { MOD_ALT } else { 0 });
+  if (e.button == CoreMouseButton.WHEEL) {
+    code |= 64;
+    code |= e.action;
+  } else {
+    code |= e.button & 3;
+    if ((e.button & 4) != 0) {
+      code |= 64;
+    }
+    if ((e.button & 8) != 0) {
+      code |= 128;
+    }
+    if (e.action == CoreMouseAction.MOVE) {
+      code |= CoreMouseAction.MOVE;
+    } else if (e.action == CoreMouseAction.UP && !isSGR) {
+      // special case - only SGR can report button on release
+      // all others have to go with NONE
+      code |= CoreMouseButton.NONE;
+    }
+  }
+  return code;
+}
+
+// Supported default encodings, in upstream's key order.
+const string[] DEFAULT_ENCODING_NAMES = ["DEFAULT", "SGR", "SGR_PIXELS"];
+
+string sgrFinal(ICoreMouseEvent e) {
+  return if (e.action == CoreMouseAction.UP && e.button != CoreMouseButton.WHEEL) { "m" } else { "M" };
+}
+
+func(ICoreMouseEvent)->string defaultEncoding(string name) {
+  if (name == "SGR") {
+    // SGR - CSI < Pb ; Px ; Py M|m. No encoding limitation.
+    return (ICoreMouseEvent e) => "\x1b[<" + eventCode(e, true) + ";" + e.col + ";" + e.row + sgrFinal(e);
+  }
+  if (name == "SGR_PIXELS") {
+    return (ICoreMouseEvent e) => "\x1b[<" + eventCode(e, true) + ";" + e.x + ";" + e.y + sgrFinal(e);
+  }
+  // DEFAULT - CSI M Pb Px Py. Single byte encoding for coords and event code.
+  // Can encode values up to 223 (1-based).
+  return (ICoreMouseEvent e) => {
+    int p0 = eventCode(e, false) + 32;
+    int p1 = e.col + 32;
+    int p2 = e.row + 32;
+    // supress mouse report if we exceed addressible range
+    if (p0 > 255 || p1 > 255 || p2 > 255) {
+      return "";
+    }
+    return "\x1b[M" + charFromCode(p0) + charFromCode(p1) + charFromCode(p2);
+  };
+}
+
+// Provides mouse tracking reports with different protocols and encodings.
+//  - protocols: NONE (default), X10, VT200, DRAG, ANY
+//  - encodings: DEFAULT, SGR, SGR_PIXELS
+export class MouseStateService extends Disposable {
+  Map<string, ICoreMouseProtocol> _protocols = new Map();
+  Map<string, func(ICoreMouseEvent)->string> _encodings = new Map();
+  string _activeProtocol = "";
+  string _activeEncoding = "";
+  (func(JsValue)->bool)? _customWheelEventHandler = null;
+
+  Emitter<int> _onProtocolChange;
+  func(func(int)->void)->IDisposable onProtocolChange;
+
+  init() {
+    super();
+    this._onProtocolChange = new Emitter();
+    this._register(this._onProtocolChange);
+    this.onProtocolChange = this._onProtocolChange.event;
+
+    // register default protocols and encodings
+    for (string name of DEFAULT_PROTOCOL_NAMES) {
+      this.addProtocol(name, defaultProtocol(name));
+    }
+    for (string name of DEFAULT_ENCODING_NAMES) {
+      this.addEncoding(name, defaultEncoding(name));
+    }
+    // call reset to set defaults
+    this.reset();
+  }
+
+  void addProtocol(string name, ICoreMouseProtocol protocol) {
+    this._protocols.set(name, protocol);
+  }
+
+  void addEncoding(string name, func(ICoreMouseEvent)->string encoding) {
+    this._encodings.set(name, encoding);
+  }
+
+  string activeProtocol() {
+    return this._activeProtocol;
+  }
+
+  bool areMouseEventsActive() {
+    return this._protocol().events != 0;
+  }
+
+  void setActiveProtocol(string name) {
+    ICoreMouseProtocol? p = this._protocols.get(name);
+    if (p == null) {
+      throw newError("unknown protocol \"" + name + "\"");
+    }
+    this._activeProtocol = name;
+    this._onProtocolChange.fire(p.events);
+  }
+
+  string activeEncoding() {
+    return this._activeEncoding;
+  }
+
+  void setActiveEncoding(string name) {
+    if (!this._encodings.has(name)) {
+      throw newError("unknown encoding \"" + name + "\"");
+    }
+    this._activeEncoding = name;
+  }
+
+  void reset() {
+    this.setActiveProtocol("NONE");
+    this.setActiveEncoding("DEFAULT");
+  }
+
+  void setCustomWheelEventHandler((func(JsValue)->bool)? customWheelEventHandler) {
+    this._customWheelEventHandler = customWheelEventHandler;
+  }
+
+  bool allowCustomWheelEvent(JsValue ev) {
+    (func(JsValue)->bool)? h = this._customWheelEventHandler;
+    if (h != null) {
+      return h(ev) != false;
+    }
+    return true;
+  }
+
+  bool restrictMouseEvent(ICoreMouseEvent e) {
+    return this._protocol().restrict(e);
+  }
+
+  string encodeMouseEvent(ICoreMouseEvent e) {
+    (func(ICoreMouseEvent)->string)? enc = this._encodings.get(this._activeEncoding);
+    if (enc == null) {
+      throw newError("unknown encoding \"" + this._activeEncoding + "\"");
+    }
+    return enc(e);
+  }
+
+  bool isDefaultEncoding() {
+    return this._activeEncoding == "DEFAULT";
+  }
+
+  bool isPixelEncoding() {
+    return this._activeEncoding == "SGR_PIXELS";
+  }
+
+  ICoreMouseProtocol _protocol() {
+    ICoreMouseProtocol? p = this._protocols.get(this._activeProtocol);
+    if (p == null) {
+      throw newError("unknown protocol \"" + this._activeProtocol + "\"");
+    }
+    return p;
+  }
+}

@@ -1,0 +1,183 @@
+// Port of src/common/TaskQueue.ts. logService is dropped (warnings go to console.warn).
+// Tasks return `true` to be called again, `false` when done (upstream `boolean | void`).
+// `IdleTaskQueue` is a factory function `newIdleTaskQueue()` (upstream: a class picked at load).
+import { consoleWarn, timeout, cancelTimeout } from "./Host";
+
+extern JsValue globalThis;
+extern class Performance {
+  float now();
+}
+extern Performance performance;
+
+export sealed class ITaskDeadline {
+  virtual float timeRemaining() {
+    return 0.0;
+  }
+}
+
+class TimeoutDeadline extends ITaskDeadline {
+  float _end;
+  init(float duration) {
+    super();
+    this._end = performance.now() + duration;
+  }
+  override float timeRemaining() {
+    float r = this._end - performance.now();
+    return if (r > 0.0) { r } else { 0.0 };
+  }
+}
+
+class IdleDeadline extends ITaskDeadline {
+  JsValue _deadline;
+  init(JsValue deadline) {
+    super();
+    this._deadline = deadline;
+  }
+  override float timeRemaining() {
+    return this._deadline.timeRemaining() as float;
+  }
+}
+
+export sealed class TaskQueue {
+  (func()->bool)[] _tasks = [];
+  JsValue _idleCallback = undefined;
+  int _i = 0;
+
+  virtual JsValue _requestCallback(func(ITaskDeadline)->void callback) {
+    return undefined;
+  }
+
+  virtual void _cancelCallback(JsValue identifier) { }
+
+  // Adds a task to the queue which will run in a future idle callback. Heavy tasks should split
+  // their work and return `true` to get called again until the work is done.
+  void enqueue(func()->bool task) {
+    this._tasks.push(task);
+    this._start();
+  }
+
+  // Flushes the queue, running all remaining tasks synchronously.
+  void flush() {
+    while (this._i < this._tasks.length) {
+      if (!this._tasks[this._i]()) {
+        this._i++;
+      }
+    }
+    this.clear();
+  }
+
+  // Clears any remaining tasks from the queue, these will not be run.
+  void clear() {
+    if (this._idleCallback.truthy()) {
+      this._cancelCallback(this._idleCallback);
+      this._idleCallback = undefined;
+    }
+    this._i = 0;
+    this._tasks.length = 0;
+  }
+
+  void _start() {
+    if (!this._idleCallback.truthy()) {
+      this._idleCallback = this._requestCallback((ITaskDeadline d) => this._process(d));
+    }
+  }
+
+  void _process(ITaskDeadline deadline) {
+    this._idleCallback = undefined;
+    float longestTask = 0.0;
+    float lastDeadlineRemaining = deadline.timeRemaining();
+    while (this._i < this._tasks.length) {
+      float taskStart = performance.now();
+      if (!this._tasks[this._i]()) {
+        this._i++;
+      }
+      // a clock change during a short task could give a negative duration; assume 1 msec
+      float taskDuration = performance.now() - taskStart;
+      if (taskDuration < 1.0) {
+        taskDuration = 1.0;
+      }
+      if (taskDuration > longestTask) {
+        longestTask = taskDuration;
+      }
+      // Guess the following task will take a similar time to the longest task in this batch, allow
+      // additional room to try avoid exceeding the deadline
+      float deadlineRemaining = deadline.timeRemaining();
+      if (longestTask * 1.5 > deadlineRemaining) {
+        // Warn when the time exceeding the deadline is over 20ms
+        float over = lastDeadlineRemaining - taskDuration;
+        if (over < -20.0) {
+          consoleWarn("task queue exceeded allotted deadline by " + (-over).round().toInt() + "ms");
+        }
+        this._start();
+        return;
+      }
+      lastDeadlineRemaining = deadlineRemaining;
+    }
+    this.clear();
+  }
+}
+
+// Runs tasks over several setTimeout ticks, trying to maintain above 60 frames per second.
+export class PriorityTaskQueue extends TaskQueue {
+  init() {
+    super();
+  }
+
+  override JsValue _requestCallback(func(ITaskDeadline)->void callback) {
+    return timeout(() => callback(new TimeoutDeadline(16.0)), 0.0);
+  }
+
+  override void _cancelCallback(JsValue identifier) {
+    cancelTimeout(identifier);
+  }
+}
+
+class IdleTaskQueueInternal extends TaskQueue {
+  init() {
+    super();
+  }
+
+  override JsValue _requestCallback(func(ITaskDeadline)->void callback) {
+    return globalThis.requestIdleCallback((JsValue d) => callback(new IdleDeadline(d)));
+  }
+
+  override void _cancelCallback(JsValue identifier) {
+    globalThis.cancelIdleCallback(identifier);
+  }
+}
+
+bool _hasIdleCallback() {
+  return globalThis.requestIdleCallback != undefined;
+}
+
+// Runs tasks over several idle callbacks, respecting the environment's idle deadline. Falls back
+// to a PriorityTaskQueue where idle callbacks are not supported.
+export TaskQueue newIdleTaskQueue() {
+  if (_hasIdleCallback()) {
+    return new IdleTaskQueueInternal();
+  }
+  return new PriorityTaskQueue();
+}
+
+// Tracks a single debounced task that will run on the next idle frame. When called multiple
+// times, only the last set task will run.
+export class DebouncedIdleTask {
+  TaskQueue _queue;
+
+  init() {
+    this._queue = newIdleTaskQueue();
+  }
+
+  void set(func()->bool task) {
+    this._queue.clear();
+    this._queue.enqueue(task);
+  }
+
+  void flush() {
+    this._queue.flush();
+  }
+
+  void dispose() {
+    this._queue.clear();
+  }
+}

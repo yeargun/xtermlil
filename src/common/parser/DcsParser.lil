@@ -1,0 +1,209 @@
+// Port of src/common/parser/DcsParser.ts. `unhook()` returns `Task<bool>?` (upstream `void | Promise<boolean>`):
+// null means done, a task means paused; call `unhook` again with the resolved value as `promiseResult`.
+import { IDcsHandler, ISubParserStackState } from "./Types";
+import { utf32ToString } from "../input/TextDecoder";
+import { Params } from "./Params";
+import { ParserConstants } from "./Constants";
+import { IDisposable, toDisposable } from "../Lifecycle";
+import { LimitedStringBuilder } from "../StringBuilder";
+
+IDcsHandler[] EMPTY_HANDLERS = [];
+
+export class DcsParser extends IDisposable {
+  Map<int, IDcsHandler[]> _handlers = new Map();
+  IDcsHandler[] _active = EMPTY_HANDLERS;
+  int _ident = 0;
+  func(int, string, Params|string|bool|null)->void _handlerFb = (int ident, string action, Params|string|bool|null payload) => { };
+  ISubParserStackState _stack = new ISubParserStackState();
+
+  init() {
+    super();
+  }
+
+  override void dispose() {
+    this._handlers = new Map();
+    this._handlerFb = (int ident, string action, Params|string|bool|null payload) => { };
+    this._active = EMPTY_HANDLERS;
+  }
+
+  IDisposable registerHandler(int ident, IDcsHandler handler) {
+    IDcsHandler[]? existing = this._handlers.get(ident);
+    IDcsHandler[] handlerList = [];
+    if (existing != null) {
+      handlerList = existing;
+    } else {
+      this._handlers.set(ident, handlerList);
+    }
+    handlerList.push(handler);
+    return toDisposable(() => {
+      int handlerIndex = handlerList.indexOf(handler);
+      if (handlerIndex != -1) {
+        handlerList.splice(handlerIndex, 1);
+      }
+    });
+  }
+
+  void clearHandler(int ident) {
+    if (this._handlers.has(ident)) {
+      this._handlers.delete(ident);
+    }
+  }
+
+  void setHandlerFallback(func(int, string, Params|string|bool|null)->void handler) {
+    this._handlerFb = handler;
+  }
+
+  void reset() {
+    // force cleanup leftover handlers
+    if (this._active.length > 0) {
+      int j = this._active.length - 1;
+      if (this._stack.paused) {
+        j = this._stack.loopPosition - 1;
+      }
+      for (; j >= 0; --j) {
+        this._active[j].unhook(false);
+      }
+    }
+    this._stack.paused = false;
+    this._active = EMPTY_HANDLERS;
+    this._ident = 0;
+  }
+
+  void hook(int ident, Params params) {
+    // always reset leftover handlers
+    this.reset();
+    this._ident = ident;
+    this._active = this._handlers.get(ident) ?? EMPTY_HANDLERS;
+    if (this._active.length == 0) {
+      this._handlerFb(this._ident, "HOOK", params);
+    } else {
+      for (int j = this._active.length - 1; j >= 0; j--) {
+        this._active[j].hook(params);
+      }
+    }
+  }
+
+  void put(Uint32Array data, int start, int end) {
+    if (this._active.length == 0) {
+      this._handlerFb(this._ident, "PUT", utf32ToString(data, start, end));
+    } else {
+      for (int j = this._active.length - 1; j >= 0; j--) {
+        this._active[j].put(data, start, end);
+      }
+    }
+  }
+
+  Task<bool>? unhook(bool success, bool promiseResult = true) {
+    if (this._active.length == 0) {
+      this._handlerFb(this._ident, "UNHOOK", success);
+    } else {
+      bool handlerResult = false;
+      int j = this._active.length - 1;
+      bool fallThrough = false;
+      if (this._stack.paused) {
+        j = this._stack.loopPosition - 1;
+        handlerResult = promiseResult;
+        fallThrough = this._stack.fallThrough;
+        this._stack.paused = false;
+      }
+      if (!fallThrough && handlerResult == false) {
+        for (; j >= 0; j--) {
+          bool|Task<bool> r = this._active[j].unhook(success);
+          if (!(r is bool)) {
+            this._stack.paused = true;
+            this._stack.loopPosition = j;
+            this._stack.fallThrough = false;
+            return r;
+          }
+          if (r == true) {
+            break;
+          }
+        }
+        j--;
+      }
+      // cleanup left over handlers (fallThrough for async)
+      for (; j >= 0; j--) {
+        bool|Task<bool> r = this._active[j].unhook(false);
+        if (!(r is bool)) {
+          this._stack.paused = true;
+          this._stack.loopPosition = j;
+          this._stack.fallThrough = true;
+          return r;
+        }
+      }
+    }
+    this._active = EMPTY_HANDLERS;
+    this._ident = 0;
+    return null;
+  }
+}
+
+Params _makeEmptyParams() {
+  Params p = new Params();
+  p.addParam(0);
+  return p;
+}
+// predefine empty params as [0] (ZDM)
+Params EMPTY_PARAMS = _makeEmptyParams();
+
+/**
+ * Convenient class to create a DCS handler from a single callback function.
+ * Note: The payload is currently limited to 50 MB (hardcoded).
+ */
+export class DcsHandler extends IDcsHandler {
+  LimitedStringBuilder _data = new LimitedStringBuilder(ParserConstants.PAYLOAD_LIMIT);
+  Params _params = EMPTY_PARAMS;
+  bool _hitLimit = false;
+  func(string, Params)->bool|Task<bool> _handler;
+
+  init(func(string, Params)->bool|Task<bool> _handler) {
+    super();
+    this._handler = _handler;
+  }
+
+  override void hook(Params params) {
+    // since we need to preserve params until `unhook`, we have to clone it
+    // (only borrowed from parser and spans multiple parser states)
+    // perf optimization:
+    // clone only, if we have non empty params, otherwise stick with default
+    if (params.length > 1 || params.params[0] != 0) {
+      this._params = params.clone();
+    } else {
+      this._params = EMPTY_PARAMS;
+    }
+    this._data.reset();
+    this._hitLimit = false;
+  }
+
+  override void put(Uint32Array data, int start, int end) {
+    if (this._hitLimit) {
+      return;
+    }
+    if (this._data.append(utf32ToString(data, start, end))) {
+      this._hitLimit = true;
+    }
+  }
+
+  override bool|Task<bool> unhook(bool success) {
+    bool|Task<bool> ret = false;
+    if (this._hitLimit) {
+      ret = false;
+    } else if (success) {
+      ret = this._handler(this._data.toString(), this._params);
+      if (!(ret is bool)) {
+        // need to hold data and params until `ret` got resolved
+        // dont care for errors, data will be freed anyway on next start
+        return ret.then((bool res) => {
+          this._params = EMPTY_PARAMS;
+          this._data.reset();
+          this._hitLimit = false;
+          return res;
+        });
+      }
+    }
+    this._params = EMPTY_PARAMS;
+    this._data.reset();
+    this._hitLimit = false;
+    return ret;
+  }
+}

@@ -1,0 +1,115 @@
+// Port of src/common/services/LogService.ts (the `traceCall` decorator is dropped).
+// Getter as method: logLevel(). Log functions take `string message, JsValue... optionalParams`;
+// a function in optionalParams is called lazily as upstream.
+import { Disposable } from "../Lifecycle";
+import { OptionsService } from "./OptionsService";
+
+extern JsValue globalThis;
+
+export shape LogLevelEnumT {
+  data int TRACE;
+  data int DEBUG;
+  data int INFO;
+  data int WARN;
+  data int ERROR;
+  data int OFF;
+}
+export const LogLevelEnumT LogLevelEnum = LogLevelEnumT{
+  TRACE: 0,
+  DEBUG: 1,
+  INFO: 2,
+  WARN: 3,
+  ERROR: 4,
+  OFF: 5
+};
+
+// optionsKeyToLogLevel; an unknown key gives OFF here (upstream: undefined, which logs nothing too).
+int optionsKeyToLogLevel(string key) {
+  return match (key) {
+    "trace" => LogLevelEnum.TRACE,
+    "debug" => LogLevelEnum.DEBUG,
+    "info" => LogLevelEnum.INFO,
+    "warn" => LogLevelEnum.WARN,
+    "error" => LogLevelEnum.ERROR,
+    "off" => LogLevelEnum.OFF,
+    _ => 6
+  };
+}
+
+const string LOG_PREFIX = "xterm.js: ";
+
+export class LogService extends Disposable {
+  OptionsService _optionsService;
+  int _logLevel = 5;
+
+  init(OptionsService optionsService) {
+    super();
+    this._optionsService = optionsService;
+    this._updateLogLevel();
+    this._register(this._optionsService.onSpecificOptionChange("logLevel", (JsValue v) => this._updateLogLevel()));
+  }
+
+  int logLevel() {
+    return this._logLevel;
+  }
+
+  void _updateLogLevel() {
+    this._logLevel = optionsKeyToLogLevel(this._optionsService.rawOptions.logLevel);
+  }
+
+  void _evalLazyOptionalParams(JsValue[] optionalParams) {
+    for (int i = 0; i < optionalParams.length; i++) {
+      JsValue p = optionalParams[i];
+      if (typeof p == "function") {
+        optionalParams[i] = p();
+      }
+    }
+  }
+
+  // `level` names the logger method; `fallback` the console method used without a logger.
+  void _log(string level, string fallback, string message, JsValue[] optionalParams) {
+    this._evalLazyOptionalParams(optionalParams);
+    JsValue logger = this._optionsService.rawOptions.logger;
+    bool hasLogger = logger != null && logger != undefined && logger.truthy();
+    JsValue[] args = [(if (hasLogger) { "" } else { LOG_PREFIX } + message) as JsValue];
+    args = args.concat(optionalParams);
+    if (hasLogger) {
+      JsValue fn = logger[level];
+      fn.apply(logger, args as JsValue);
+    } else {
+      JsValue c = globalThis.console;
+      JsValue fn = c[fallback];
+      fn.apply(c, args as JsValue);
+    }
+  }
+
+  void trace(string message, JsValue... optionalParams) {
+    if (this._logLevel <= LogLevelEnum.TRACE) {
+      this._log("trace", "log", message, optionalParams);
+    }
+  }
+
+  void debug(string message, JsValue... optionalParams) {
+    if (this._logLevel <= LogLevelEnum.DEBUG) {
+      this._log("debug", "log", message, optionalParams);
+    }
+  }
+
+  void info(string message, JsValue... optionalParams) {
+    if (this._logLevel <= LogLevelEnum.INFO) {
+      this._log("info", "info", message, optionalParams);
+    }
+  }
+
+  void warn(string message, JsValue... optionalParams) {
+    if (this._logLevel <= LogLevelEnum.WARN) {
+      this._log("warn", "warn", message, optionalParams);
+    }
+  }
+
+  void error(string message, JsValue... optionalParams) {
+    if (this._logLevel <= LogLevelEnum.ERROR) {
+      this._log("error", "error", message, optionalParams);
+    }
+  }
+}

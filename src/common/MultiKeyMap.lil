@@ -1,0 +1,72 @@
+// Port of src/common/MultiKeyMap.ts. Upstream keys are `string | number` type parameters; Map keys
+// cannot be type parameters (no portable identity contract), so keys are `int` here (the only user,
+// ColorContrastCache, keys by rgba ints): TwoKeyMap<TValue>, FourKeyMap<TValue>.
+// Absence is unified: `get` returns `V?`, so a stored "no value" (upstream ColorContrastCache stores
+// `null` to mean "computed, no result") and a missing entry look the same; `has` (added here, not
+// upstream) tells them apart.
+
+export class TwoKeyMap<TValue> {
+  Map<int, Map<int, TValue>> _data = new Map();
+
+  init() { }
+
+  void set(int first, int second, TValue value) {
+    Map<int, TValue>? inner = this._data.get(first);
+    if (inner == null) {
+      Map<int, TValue> created = new Map();
+      this._data.set(first, created);
+      created.set(second, value);
+      return;
+    }
+    inner.set(second, value);
+  }
+
+  TValue? get(int first, int second) {
+    Map<int, TValue>? inner = this._data.get(first);
+    if (inner == null) {
+      return null;
+    }
+    return inner.get(second);
+  }
+
+  bool has(int first, int second) {
+    Map<int, TValue>? inner = this._data.get(first);
+    if (inner == null) {
+      return false;
+    }
+    return inner.has(second);
+  }
+
+  void clear() {
+    this._data = new Map();
+  }
+}
+
+export class FourKeyMap<TValue> {
+  TwoKeyMap<TwoKeyMap<TValue>> _data = new TwoKeyMap();
+
+  init() { }
+
+  void set(int first, int second, int third, int fourth, TValue value) {
+    TwoKeyMap<TValue>? inner = this._data.get(first, second);
+    if (inner == null) {
+      TwoKeyMap<TValue> created = new TwoKeyMap();
+      this._data.set(first, second, created);
+      created.set(third, fourth, value);
+      return;
+    }
+    inner.set(third, fourth, value);
+  }
+
+  TValue? get(int first, int second, int third, int fourth) {
+    TwoKeyMap<TValue>? inner = this._data.get(first, second);
+    if (inner == null) {
+      return null;
+    }
+    return inner.get(third, fourth);
+  }
+
+  void clear() {
+    this._data.clear();
+  }
+}

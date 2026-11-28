@@ -25,3 +25,291 @@ export string utf32ToString(Uint32Array data, int start = 0, int end = -1) {
   }
   return result;
 }
+
+// StringToUtf32 - decodes UTF16 sequences into UTF32 codepoints.
+// To keep the decoder in line with JS strings it handles single surrogates as UCS2.
+export class StringToUtf32 {
+  int _interim = 0;
+
+  init() { }
+
+  void clear() {
+    this._interim = 0;
+  }
+
+  // Decodes `input` into `target`, returns the number of codepoints written. A trailing high
+  // surrogate is carried over to the next call.
+  int decode(string input, Uint32Array target) {
+    int length = input.length;
+
+    if (length == 0) {
+      return 0;
+    }
+
+    int size = 0;
+    int startPos = 0;
+
+    // handle leftover surrogate high
+    if (this._interim != 0) {
+      int second = input.charCodeAt(startPos++) | 0;
+      if (0xDC00 <= second && second <= 0xDFFF) {
+        target[size++] = (this._interim - 0xD800) * 0x400 + second - 0xDC00 + 0x10000;
+      } else {
+        // illegal codepoint (USC2 handling)
+        target[size++] = this._interim;
+        target[size++] = second;
+      }
+      this._interim = 0;
+    }
+
+    for (int i = startPos; i < length; ++i) {
+      int code = input.charCodeAt(i) | 0;
+      // surrogate pair first
+      if (0xD800 <= code && code <= 0xDBFF) {
+        if (++i >= length) {
+          this._interim = code;
+          return size;
+        }
+        int second = input.charCodeAt(i) | 0;
+        if (0xDC00 <= second && second <= 0xDFFF) {
+          target[size++] = (code - 0xD800) * 0x400 + second - 0xDC00 + 0x10000;
+        } else {
+          // illegal codepoint (USC2 handling)
+          target[size++] = code;
+          target[size++] = second;
+        }
+        continue;
+      }
+      if (code == 0xFEFF) {
+        // BOM
+        continue;
+      }
+      target[size++] = code;
+    }
+    return size;
+  }
+}
+
+// Utf8Decoder - decodes UTF8 byte sequences into UTF32 codepoints. Up to 3 bytes of an incomplete
+// sequence are kept in `interim` for the next call.
+export class Utf8ToUtf32 {
+  Uint8Array interim = new Uint8Array(3);
+
+  init() { }
+
+  void clear() {
+    this.interim.fill(0);
+  }
+
+  // Decodes `input` into `target`, returns the number of codepoints written.
+  int decode(Uint8Array input, Uint32Array target) {
+    int length = input.length;
+
+    if (length == 0) {
+      return 0;
+    }
+
+    int size = 0;
+    int byte1 = 0;
+    int byte2 = 0;
+    int byte3 = 0;
+    int byte4 = 0;
+    int codepoint = 0;
+    int startPos = 0;
+
+    // handle leftover bytes
+    if (this.interim[0] != 0) {
+      bool discardInterim = false;
+      int cp = this.interim[0];
+      cp &= if ((cp & 0xE0) == 0xC0) { 0x1F } else { if ((cp & 0xF0) == 0xE0) { 0x0F } else { 0x07 } };
+      int pos = 0;
+      int tmp = 0;
+      // upstream: while ((tmp = this.interim[++pos]) && pos < 4); interim has 3 slots
+      while (true) {
+        pos++;
+        if (pos >= 3) {
+          break;
+        }
+        tmp = this.interim[pos];
+        if (tmp == 0) {
+          break;
+        }
+        cp <<= 6;
+        cp |= tmp & 0x3F;
+      }
+      // missing bytes - read ahead from input
+      int type = if ((this.interim[0] & 0xE0) == 0xC0) { 2 } else { if ((this.interim[0] & 0xF0) == 0xE0) { 3 } else { 4 } };
+      int missing = type - pos;
+      while (startPos < missing) {
+        if (startPos >= length) {
+          return 0;
+        }
+        tmp = input[startPos++];
+        if ((tmp & 0xC0) != 0x80) {
+          // wrong continuation, discard interim bytes completely
+          startPos--;
+          discardInterim = true;
+          break;
+        } else {
+          // need to save so we can continue short inputs in next call
+          this.interim[pos++] = tmp;
+          cp <<= 6;
+          cp |= tmp & 0x3F;
+        }
+      }
+      if (!discardInterim) {
+        // final test is type dependent
+        if (type == 2) {
+          if (cp < 0x80) {
+            // wrong starter byte
+            startPos--;
+          } else {
+            target[size++] = cp;
+          }
+        } else if (type == 3) {
+          if (cp < 0x0800 || (cp >= 0xD800 && cp <= 0xDFFF) || cp == 0xFEFF) {
+            // illegal codepoint or BOM
+          } else {
+            target[size++] = cp;
+          }
+        } else {
+          if (cp < 0x010000 || cp > 0x10FFFF) {
+            // illegal codepoint
+          } else {
+            target[size++] = cp;
+          }
+        }
+      }
+      this.interim.fill(0);
+    }
+
+    // loop through input
+    int fourStop = length - 4;
+    int i = startPos;
+    while (i < length) {
+      while (i < fourStop) {
+        byte1 = input[i];
+        if ((byte1 & 0x80) != 0) {
+          break;
+        }
+        byte2 = input[i + 1];
+        if ((byte2 & 0x80) != 0) {
+          break;
+        }
+        byte3 = input[i + 2];
+        if ((byte3 & 0x80) != 0) {
+          break;
+        }
+        byte4 = input[i + 3];
+        if ((byte4 & 0x80) != 0) {
+          break;
+        }
+        target[size++] = byte1;
+        target[size++] = byte2;
+        target[size++] = byte3;
+        target[size++] = byte4;
+        i += 4;
+      }
+
+      // reread byte1
+      byte1 = input[i++];
+
+      if (byte1 < 0x80) {
+        // 1 byte
+        target[size++] = byte1;
+      } else if ((byte1 & 0xE0) == 0xC0) {
+        // 2 bytes
+        if (i >= length) {
+          this.interim[0] = byte1;
+          return size;
+        }
+        byte2 = input[i++];
+        if ((byte2 & 0xC0) != 0x80) {
+          // wrong continuation
+          i--;
+          continue;
+        }
+        codepoint = (byte1 & 0x1F) << 6 | (byte2 & 0x3F);
+        if (codepoint < 0x80) {
+          // wrong starter byte
+          i--;
+          continue;
+        }
+        target[size++] = codepoint;
+      } else if ((byte1 & 0xF0) == 0xE0) {
+        // 3 bytes
+        if (i >= length) {
+          this.interim[0] = byte1;
+          return size;
+        }
+        byte2 = input[i++];
+        if ((byte2 & 0xC0) != 0x80) {
+          // wrong continuation
+          i--;
+          continue;
+        }
+        if (i >= length) {
+          this.interim[0] = byte1;
+          this.interim[1] = byte2;
+          return size;
+        }
+        byte3 = input[i++];
+        if ((byte3 & 0xC0) != 0x80) {
+          // wrong continuation
+          i--;
+          continue;
+        }
+        codepoint = (byte1 & 0x0F) << 12 | (byte2 & 0x3F) << 6 | (byte3 & 0x3F);
+        if (codepoint < 0x0800 || (codepoint >= 0xD800 && codepoint <= 0xDFFF) || codepoint == 0xFEFF) {
+          // illegal codepoint or BOM, no i-- here
+          continue;
+        }
+        target[size++] = codepoint;
+      } else if ((byte1 & 0xF8) == 0xF0) {
+        // 4 bytes
+        if (i >= length) {
+          this.interim[0] = byte1;
+          return size;
+        }
+        byte2 = input[i++];
+        if ((byte2 & 0xC0) != 0x80) {
+          // wrong continuation
+          i--;
+          continue;
+        }
+        if (i >= length) {
+          this.interim[0] = byte1;
+          this.interim[1] = byte2;
+          return size;
+        }
+        byte3 = input[i++];
+        if ((byte3 & 0xC0) != 0x80) {
+          // wrong continuation
+          i--;
+          continue;
+        }
+        if (i >= length) {
+          this.interim[0] = byte1;
+          this.interim[1] = byte2;
+          this.interim[2] = byte3;
+          return size;
+        }
+        byte4 = input[i++];
+        if ((byte4 & 0xC0) != 0x80) {
+          // wrong continuation
+          i--;
+          continue;
+        }
+        codepoint = (byte1 & 0x07) << 18 | (byte2 & 0x3F) << 12 | (byte3 & 0x3F) << 6 | (byte4 & 0x3F);
+        if (codepoint < 0x010000 || codepoint > 0x10FFFF) {
+          // illegal codepoint, no i-- here
+          continue;
+        }
+        target[size++] = codepoint;
+      } else {
+        // illegal byte, just skip
+      }
+    }
+    return size;
+  }
+}

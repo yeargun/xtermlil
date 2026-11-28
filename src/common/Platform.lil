@@ -64,10 +64,10 @@ export int getSafariVersion() {
   return parseIntJs(m[1]);
 }
 
-extern int parseInt(JsValue s, int radix);
+extern float parseInt(string s, int radix);
 
 int parseIntJs(JsValue s) {
-  return parseInt(s, 10);
+  return parseInt(s as string, 10).toInt();
 }
 
 export bool isMac() {

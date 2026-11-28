@@ -1,0 +1,223 @@
+// Port of src/common/CircularList.ts.
+// Getters/setters: `length` is a real field (upstream's `_length`; read it directly, write it
+// only through `setLength`), `maxLength()` / `setMaxLength(n)`, `isFull()`.
+// The backing array grows lazily up to maxLength (upstream preallocates a sparse
+// `new Array(maxLength)`), so a huge scrollback costs nothing up front.
+import { Disposable, IDisposable } from "./Lifecycle";
+import { Emitter } from "./Event";
+import { newError } from "./Host";
+
+export class IInsertEvent {
+  int index;
+  int amount;
+  init(int index, int amount) {
+    this.index = index;
+    this.amount = amount;
+  }
+}
+
+export class IDeleteEvent {
+  int index;
+  int amount;
+  init(int index, int amount) {
+    this.index = index;
+    this.amount = amount;
+  }
+}
+
+export class CircularList<T> extends Disposable {
+  T?[] _array = [];
+  int _startIndex = 0;
+  // upstream `_length`; public read-only by convention (write with setLength)
+  int length = 0;
+  int _maxLength;
+
+  Emitter<IDeleteEvent> onDeleteEmitter;
+  func(func(IDeleteEvent)->void)->IDisposable onDelete;
+  Emitter<IInsertEvent> onInsertEmitter;
+  func(func(IInsertEvent)->void)->IDisposable onInsert;
+  Emitter<int> onTrimEmitter;
+  func(func(int)->void)->IDisposable onTrim;
+
+  init(int maxLength) {
+    super();
+    this.onDeleteEmitter = new Emitter();
+    this._register(this.onDeleteEmitter);
+    this.onDelete = this.onDeleteEmitter.event;
+    this.onInsertEmitter = new Emitter();
+    this._register(this.onInsertEmitter);
+    this.onInsert = this.onInsertEmitter.event;
+    this.onTrimEmitter = new Emitter();
+    this._register(this.onTrimEmitter);
+    this.onTrim = this.onTrimEmitter.event;
+    this._maxLength = maxLength;
+  }
+
+  int maxLength() {
+    return this._maxLength;
+  }
+
+  void setMaxLength(int newMaxLength) {
+    // There was no change in maxLength, return early.
+    if (this._maxLength == newMaxLength) {
+      return;
+    }
+    // Reconstruct array, starting at index 0. Only transfer values from the
+    // indexes 0 to length.
+    T?[] newArray = [];
+    int n = if (newMaxLength < this.length) { newMaxLength } else { this.length };
+    for (int i = 0; i < n; i++) {
+      newArray.push(this._read(this._getCyclicIndex(i)));
+    }
+    this._array = newArray;
+    this._maxLength = newMaxLength;
+    this._startIndex = 0;
+  }
+
+  void setLength(int newLength) {
+    if (newLength > this.length) {
+      for (int i = this.length; i < newLength; i++) {
+        this._write(i, null);
+      }
+    }
+    this.length = newLength;
+  }
+
+  // No bounds checking upstream; an index outside the backing array reads as absent.
+  T? get(int index) {
+    return this._read(this._getCyclicIndex(index));
+  }
+
+  void set(int index, T? value) {
+    this._write(this._getCyclicIndex(index), value);
+  }
+
+  void push(T value) {
+    this._write(this._getCyclicIndex(this.length), value);
+    if (this.length == this._maxLength) {
+      this._startIndex = (this._startIndex + 1) % this._maxLength;
+      this.onTrimEmitter.fire(1);
+    } else {
+      this.length++;
+    }
+  }
+
+  T recycle() {
+    if (this.length != this._maxLength) {
+      throw newError("Can only recycle when the buffer is full");
+    }
+    this._startIndex = (this._startIndex + 1) % this._maxLength;
+    this.onTrimEmitter.fire(1);
+    T? v = this._read(this._getCyclicIndex(this.length - 1));
+    if (v == null) {
+      throw newError("Can only recycle when the buffer is full");
+    }
+    return v;
+  }
+
+  bool isFull() {
+    return this.length == this._maxLength;
+  }
+
+  T? pop() {
+    T? v = this._read(this._getCyclicIndex(this.length - 1));
+    this.length--;
+    return v;
+  }
+
+  void splice(int start, int deleteCount, T... items) {
+    // Delete items
+    if (deleteCount != 0) {
+      for (int i = start; i < this.length - deleteCount; i++) {
+        this._write(this._getCyclicIndex(i), this._read(this._getCyclicIndex(i + deleteCount)));
+      }
+      this.length -= deleteCount;
+      this.onDeleteEmitter.fire(new IDeleteEvent(start, deleteCount));
+    }
+
+    // Add items
+    int count = items.length;
+    for (int i = this.length - 1; i >= start; i--) {
+      this._write(this._getCyclicIndex(i + count), this._read(this._getCyclicIndex(i)));
+    }
+    for (int i = 0; i < count; i++) {
+      this._write(this._getCyclicIndex(start + i), items[i]);
+    }
+    if (count != 0) {
+      this.onInsertEmitter.fire(new IInsertEvent(start, count));
+    }
+
+    // Adjust length as needed
+    if (this.length + count > this._maxLength) {
+      int countToTrim = (this.length + count) - this._maxLength;
+      this._startIndex += countToTrim;
+      this.length = this._maxLength;
+      this.onTrimEmitter.fire(countToTrim);
+    } else {
+      this.length += count;
+    }
+  }
+
+  void trimStart(int count) {
+    if (count > this.length) {
+      count = this.length;
+    }
+    this._startIndex += count;
+    this.length -= count;
+    this.onTrimEmitter.fire(count);
+  }
+
+  void shiftElements(int start, int count, int offset) {
+    if (count <= 0) {
+      return;
+    }
+    if (start < 0 || start >= this.length) {
+      throw newError("start argument out of range");
+    }
+    if (start + offset < 0) {
+      throw newError("Cannot shift elements in list beyond index 0");
+    }
+
+    if (offset > 0) {
+      for (int i = count - 1; i >= 0; i--) {
+        this.set(start + i + offset, this.get(start + i));
+      }
+      int expandListBy = (start + count + offset) - this.length;
+      if (expandListBy > 0) {
+        this.length += expandListBy;
+        while (this.length > this._maxLength) {
+          this.length--;
+          this._startIndex++;
+          this.onTrimEmitter.fire(1);
+        }
+      }
+    } else {
+      for (int i = 0; i < count; i++) {
+        this.set(start + i + offset, this.get(start + i));
+      }
+    }
+  }
+
+  int _getCyclicIndex(int index) {
+    return (this._startIndex + index) % this._maxLength;
+  }
+
+  T? _read(int i) {
+    return this._array.get(i);
+  }
+
+  void _write(int i, T? value) {
+    T?[] a = this._array;
+    if (i < 0) {
+      return;
+    }
+    if (i < a.length) {
+      a[i] = value;
+      return;
+    }
+    while (a.length < i) {
+      a.push(null);
+    }
+    a.push(value);
+  }
+}

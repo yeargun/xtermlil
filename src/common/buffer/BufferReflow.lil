@@ -1,0 +1,213 @@
+// Port of src/common/buffer/BufferReflow.ts.
+import { BufferLine } from "./BufferLine";
+import { CellData } from "./CellData";
+import { CircularList, IDeleteEvent } from "../CircularList";
+import { imin, newError } from "../Host";
+
+export class INewLayoutResult {
+  int[] layout;
+  int countRemoved;
+  init(int[] layout, int countRemoved) {
+    this.layout = layout;
+    this.countRemoved = countRemoved;
+  }
+}
+
+BufferLine _lineAt(CircularList<BufferLine> lines, int i) {
+  BufferLine? l = lines.get(i);
+  if (l == null) {
+    throw newError("BufferReflow: missing line " + i);
+  }
+  return l;
+}
+
+// Evaluates and returns indexes to be removed after a reflow larger occurs. Lines will be removed
+// when a wrapped line unwraps. Result is pairs of [index, count].
+export int[] reflowLargerGetLinesToRemove(CircularList<BufferLine> lines, int oldCols, int newCols, int bufferAbsoluteY, CellData nullCell, bool reflowCursorLine) {
+  // Gather all BufferLines that need to be removed from the Buffer here so that they can be
+  // batched up and only committed once
+  int[] toRemove = [];
+
+  for (int y = 0; y < lines.length - 1; y++) {
+    // Check if this row is wrapped
+    int i = y;
+    BufferLine? nextLine = lines.get(++i);
+    if (nextLine == null || !nextLine.isWrapped) {
+      continue;
+    }
+
+    // Check how many lines it's wrapped for
+    BufferLine[] wrappedLines = [_lineAt(lines, y)];
+    while (i < lines.length) {
+      BufferLine? n = nextLine;
+      if (n == null) {
+        break;
+      } else {
+        if (!n.isWrapped) {
+          break;
+        }
+        wrappedLines.push(n);
+        nextLine = lines.get(++i);
+      }
+    }
+
+    if (!reflowCursorLine) {
+      // If these lines contain the cursor don't touch them, the program will handle fixing up
+      // wrapped lines with the cursor
+      if (bufferAbsoluteY >= y && bufferAbsoluteY < i) {
+        y += wrappedLines.length - 1;
+        continue;
+      }
+    }
+
+    // Copy buffer data to new locations
+    int destLineIndex = 0;
+    int destCol = getWrappedLineTrimmedLength(wrappedLines, destLineIndex, oldCols);
+    int srcLineIndex = 1;
+    int srcCol = 0;
+    while (srcLineIndex < wrappedLines.length) {
+      int srcTrimmedTineLength = getWrappedLineTrimmedLength(wrappedLines, srcLineIndex, oldCols);
+      int srcRemainingCells = srcTrimmedTineLength - srcCol;
+      int destRemainingCells = newCols - destCol;
+      int cellsToCopy = imin(srcRemainingCells, destRemainingCells);
+
+      wrappedLines[destLineIndex].copyCellsFrom(wrappedLines[srcLineIndex], srcCol, destCol, cellsToCopy, false);
+
+      destCol += cellsToCopy;
+      if (destCol == newCols) {
+        destLineIndex++;
+        destCol = 0;
+      }
+      srcCol += cellsToCopy;
+      if (srcCol == srcTrimmedTineLength) {
+        srcLineIndex++;
+        srcCol = 0;
+      }
+
+      // Make sure the last cell isn't wide, if it is copy it to the current dest
+      if (destCol == 0 && destLineIndex != 0) {
+        if (wrappedLines[destLineIndex - 1].getWidth(newCols - 1) == 2) {
+          wrappedLines[destLineIndex].copyCellsFrom(wrappedLines[destLineIndex - 1], newCols - 1, destCol++, 1, false);
+          // Null out the end of the last row
+          wrappedLines[destLineIndex - 1].setCell(newCols - 1, nullCell);
+        }
+      }
+    }
+
+    // Clear out remaining cells or fragments could remain;
+    wrappedLines[destLineIndex].replaceCells(destCol, newCols, nullCell);
+
+    // Work backwards and remove any rows at the end that only contain null cells
+    int countToRemove = 0;
+    for (int k = wrappedLines.length - 1; k > 0; k--) {
+      if (k > destLineIndex || wrappedLines[k].getTrimmedLength() == 0) {
+        countToRemove++;
+      } else {
+        break;
+      }
+    }
+
+    if (countToRemove > 0) {
+      toRemove.push(y + wrappedLines.length - countToRemove); // index
+      toRemove.push(countToRemove);
+    }
+
+    y += wrappedLines.length - 1;
+  }
+  return toRemove;
+}
+
+// Creates and return the new layout for lines given an array of indexes to be removed.
+export INewLayoutResult reflowLargerCreateNewLayout(CircularList<BufferLine> lines, int[] toRemove) {
+  int[] layout = [];
+  // First iterate through the list and get the actual indexes to use for rows
+  int nextToRemoveIndex = 0;
+  int nextToRemoveStart = toRemove.get(nextToRemoveIndex) ?? -1;
+  int countRemovedSoFar = 0;
+  for (int i = 0; i < lines.length; i++) {
+    if (nextToRemoveStart == i) {
+      int countToRemove = toRemove.get(++nextToRemoveIndex) ?? 0;
+
+      // Tell markers that there was a deletion
+      lines.onDeleteEmitter.fire(new IDeleteEvent(i - countRemovedSoFar, countToRemove));
+
+      i += countToRemove - 1;
+      countRemovedSoFar += countToRemove;
+      nextToRemoveStart = toRemove.get(++nextToRemoveIndex) ?? -1;
+    } else {
+      layout.push(i);
+    }
+  }
+  return new INewLayoutResult(layout, countRemovedSoFar);
+}
+
+// Applies a new layout to the buffer. This essentially does the same as many splice calls but it's
+// done all at once in a single iteration through the list since splice is very expensive.
+export void reflowLargerApplyNewLayout(CircularList<BufferLine> lines, int[] newLayout) {
+  // Record original lines so they don't get overridden when we rearrange the list
+  BufferLine[] newLayoutLines = [];
+  for (int i = 0; i < newLayout.length; i++) {
+    newLayoutLines.push(_lineAt(lines, newLayout[i]));
+  }
+
+  // Rearrange the list
+  for (int i = 0; i < newLayoutLines.length; i++) {
+    lines.set(i, newLayoutLines[i]);
+  }
+  lines.setLength(newLayout.length);
+}
+
+// Gets the new line lengths for a given wrapped line: pre-computes the wrapping points since wide
+// characters may need to be wrapped onto the following line. Calling this with `newCols == 1`
+// will lock up (as upstream).
+export int[] reflowSmallerGetNewLineLengths(BufferLine[] wrappedLines, int oldCols, int newCols) {
+  int[] newLineLengths = [];
+  int cellsNeeded = 0;
+  for (int i = 0; i < wrappedLines.length; i++) {
+    cellsNeeded += getWrappedLineTrimmedLength(wrappedLines, i, oldCols);
+  }
+
+  // Use srcCol and srcLine to find the new wrapping point, use that to get the cellsAvailable and
+  // linesNeeded
+  int srcCol = 0;
+  int srcLine = 0;
+  int cellsAvailable = 0;
+  while (cellsAvailable < cellsNeeded) {
+    if (cellsNeeded - cellsAvailable < newCols) {
+      // Add the final line and exit the loop
+      newLineLengths.push(cellsNeeded - cellsAvailable);
+      break;
+    }
+    srcCol += newCols;
+    int oldTrimmedLength = getWrappedLineTrimmedLength(wrappedLines, srcLine, oldCols);
+    if (srcCol > oldTrimmedLength) {
+      srcCol -= oldTrimmedLength;
+      srcLine++;
+    }
+    bool endsWithWide = wrappedLines[srcLine].getWidth(srcCol - 1) == 2;
+    if (endsWithWide) {
+      srcCol--;
+    }
+    int lineLength = if (endsWithWide) { newCols - 1 } else { newCols };
+    newLineLengths.push(lineLength);
+    cellsAvailable += lineLength;
+  }
+
+  return newLineLengths;
+}
+
+export int getWrappedLineTrimmedLength(BufferLine[] lines, int i, int cols) {
+  // If this is the last row in the wrapped line, get the actual trimmed length
+  if (i == lines.length - 1) {
+    return lines[i].getTrimmedLength();
+  }
+  // Detect whether the following line starts with a wide character and the end of the current line
+  // is null, if so then we can be pretty sure the null character should be excluded from the line
+  // length
+  bool endsInNull = lines[i].hasContent(cols - 1) == 0 && lines[i].getWidth(cols - 1) == 1;
+  bool followingLineStartsWithWide = lines[i + 1].getWidth(0) == 2;
+  if (endsInNull && followingLineStartsWithWide) {
+    return cols - 1;
+  }
+  return cols;
+}

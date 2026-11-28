@@ -1,0 +1,136 @@
+// Port of src/common/services/CoreService.ts.
+// IModes, IDecPrivateModes and IKittyKeyboardState (upstream common/Types.ts interfaces) are small
+// classes here with upstream field names; DEFAULT_* + structuredClone become fresh instances.
+import { Disposable, IDisposable } from "../Lifecycle";
+import { Emitter, VoidEmitter } from "../Event";
+import { Buffer } from "../buffer/Buffer";
+import { BufferService } from "./BufferService";
+import { LogService } from "./LogService";
+import { OptionsService } from "./OptionsService";
+
+export class IModes {
+  bool insertMode = false;
+}
+
+export class IDecPrivateModes {
+  bool applicationCursorKeys = false;
+  bool applicationKeypad = false;
+  bool bracketedPasteMode = false;
+  bool colorSchemeUpdates = false;
+  bool? cursorBlink = null;
+  // CursorStyle ('block' | 'underline' | 'bar') or null
+  string? cursorStyle = null;
+  bool origin = false;
+  bool reverseWraparound = false;
+  bool sendFocus = false;
+  bool synchronizedOutput = false;
+  bool win32InputMode = false;
+  bool wraparound = true; // defaults: xterm - true, vt100 - false
+}
+
+// Kitty keyboard protocol state: per-screen stacks of enhancement flags.
+export class IKittyKeyboardState {
+  // Current active enhancement flags (for current screen)
+  int flags = 0;
+  // Saved flags for main screen when alt is active
+  int mainFlags = 0;
+  // Saved flags for alternate screen when main is active
+  int altFlags = 0;
+  // Stack of flags for main screen
+  int[] mainStack = [];
+  // Stack of flags for alternate screen
+  int[] altStack = [];
+}
+
+export class CoreService extends Disposable {
+  bool isCursorInitialized;
+  bool isCursorHidden = false;
+  IModes modes;
+  IDecPrivateModes decPrivateModes;
+  IKittyKeyboardState kittyKeyboard;
+
+  Emitter<string> _onData;
+  func(func(string)->void)->IDisposable onData;
+  VoidEmitter _onUserInput;
+  func(func()->void)->IDisposable onUserInput;
+  Emitter<string> _onBinary;
+  func(func(string)->void)->IDisposable onBinary;
+  VoidEmitter _onRequestScrollToBottom;
+  func(func()->void)->IDisposable onRequestScrollToBottom;
+
+  BufferService _bufferService;
+  LogService _logService;
+  OptionsService _optionsService;
+
+  init(BufferService bufferService, LogService logService, OptionsService optionsService) {
+    super();
+    this._onData = new Emitter();
+    this._register(this._onData);
+    this.onData = this._onData.event;
+    this._onUserInput = new VoidEmitter();
+    this._register(this._onUserInput);
+    this.onUserInput = this._onUserInput.event;
+    this._onBinary = new Emitter();
+    this._register(this._onBinary);
+    this.onBinary = this._onBinary.event;
+    this._onRequestScrollToBottom = new VoidEmitter();
+    this._register(this._onRequestScrollToBottom);
+    this.onRequestScrollToBottom = this._onRequestScrollToBottom.event;
+    this._bufferService = bufferService;
+    this._logService = logService;
+    this._optionsService = optionsService;
+    this.isCursorInitialized = optionsService.rawOptions.showCursorImmediately;
+    this.modes = new IModes();
+    this.decPrivateModes = new IDecPrivateModes();
+    this.kittyKeyboard = new IKittyKeyboardState();
+  }
+
+  void reset() {
+    this.modes = new IModes();
+    this.decPrivateModes = new IDecPrivateModes();
+    this.kittyKeyboard = new IKittyKeyboardState();
+  }
+
+  void triggerDataEvent(string data, bool wasUserInput = false) {
+    // Prevents all events to pty process if stdin is disabled
+    if (this._optionsService.rawOptions.disableStdin) {
+      return;
+    }
+
+    // Input is being sent to the terminal, the terminal should focus the prompt.
+    Buffer buffer = this._bufferService.buffer();
+    if (wasUserInput && this._optionsService.rawOptions.scrollOnUserInput && buffer.ybase != buffer.ydisp) {
+      this._onRequestScrollToBottom.fire();
+    }
+
+    // Fire onUserInput so listeners can react as well (eg. clear selection)
+    if (wasUserInput) {
+      this._onUserInput.fire();
+    }
+
+    // Fire onData API
+    this._logService.debug("sending data \"" + data + "\"");
+    func()->JsValue codes = () => charCodes(data);
+    this._logService.trace("sending data (codes)", codes as JsValue);
+    this._onData.fire(data);
+  }
+
+  void triggerBinaryEvent(string data) {
+    if (this._optionsService.rawOptions.disableStdin) {
+      return;
+    }
+    this._logService.debug("sending binary \"" + data + "\"");
+    func()->JsValue codes = () => charCodes(data);
+    this._logService.trace("sending binary (codes)", codes as JsValue);
+    this._onBinary.fire(data);
+  }
+}
+
+// data.split('').map(e => e.charCodeAt(0))
+JsValue charCodes(string data) {
+  int[] codes = [];
+  for (int i = 0; i < data.length; i++) {
+    codes.push(data.charCodeAt(i) | 0);
+  }
+  return codes as JsValue;
+}

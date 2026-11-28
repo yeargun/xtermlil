@@ -1,0 +1,169 @@
+// Port of src/common/Async.ts: minimal async helpers for the core.
+import { timeout as hostTimeout, cancelTimeout, interval as hostInterval, cancelInterval, microtask, newError } from "./Host";
+import { IDisposable, DisposableStore, toDisposable } from "./Lifecycle";
+
+extern JsValue Promise;
+
+// A Promise that resolves after `millis` (upstream `timeout(millis): Promise<void>`). Returned as
+// the host Promise (JsValue): `Task<void>` is not a valid type argument.
+export JsValue timeout(float millis) {
+  return JS.construct(Promise, (JsValue resolve) => {
+    hostTimeout(() => { resolve(); }, millis);
+  });
+}
+
+// Creates a timeout that can be disposed using its returned value. With `store`, the timeout's
+// disposable is added to it and disposed when the timeout fires.
+export IDisposable disposableTimeout(func()->void handler, float timeout = 0, DisposableStore? store = null) {
+  IDisposable? disposable = null;
+  JsValue timer = hostTimeout(() => {
+    handler();
+    if (store != null) {
+      IDisposable? d = disposable;
+      if (d != null) {
+        d.dispose();
+      }
+    }
+  }, timeout);
+  IDisposable created = toDisposable(() => {
+    cancelTimeout(timer);
+  });
+  disposable = created;
+  if (store != null) {
+    store.add(created);
+  }
+  return created;
+}
+
+export class TimeoutTimer extends IDisposable {
+  // upstream `_token: any = -1`; absent here means "not set"
+  JsValue? _token = null;
+  bool _isDisposed = false;
+
+  init() {
+    super();
+  }
+
+  override void dispose() {
+    this.cancel();
+    this._isDisposed = true;
+  }
+
+  void cancel() {
+    JsValue? token = this._token;
+    if (token != null) {
+      cancelTimeout(token);
+      this._token = null;
+    }
+  }
+
+  void cancelAndSet(func()->void runner, float timeout) {
+    if (this._isDisposed) {
+      throw newError("Calling cancelAndSet on a disposed TimeoutTimer");
+    }
+    this.cancel();
+    this._token = hostTimeout(() => {
+      this._token = null;
+      runner();
+    }, timeout);
+  }
+
+  void setIfNotSet(func()->void runner, float timeout) {
+    if (this._isDisposed) {
+      throw newError("Calling setIfNotSet on a disposed TimeoutTimer");
+    }
+    if (this._token != null) {
+      return;
+    }
+    this._token = hostTimeout(() => {
+      this._token = null;
+      runner();
+    }, timeout);
+  }
+}
+
+// Schedules a single runner on the microtask queue. A scheduled microtask cannot be unqueued;
+// cancel() prevents the runner from executing if it has not run yet.
+export class MicrotaskTimer extends IDisposable {
+  bool _isScheduled = false;
+  bool _isDisposed = false;
+
+  init() {
+    super();
+  }
+
+  override void dispose() {
+    this.cancel();
+    this._isDisposed = true;
+  }
+
+  void cancel() {
+    this._isScheduled = false;
+  }
+
+  void set(func()->void runner) {
+    if (this._isDisposed) {
+      throw newError("Calling set on a disposed MicrotaskTimer");
+    }
+    if (this._isScheduled) {
+      return;
+    }
+    this._isScheduled = true;
+    microtask(() => {
+      if (!this._isScheduled) {
+        return;
+      }
+      this._isScheduled = false;
+      runner();
+    });
+  }
+}
+
+export class IntervalTimer extends IDisposable {
+  IDisposable? _disposable = null;
+  bool _isDisposed = false;
+
+  init() {
+    super();
+  }
+
+  void cancel() {
+    IDisposable? d = this._disposable;
+    if (d != null) {
+      d.dispose();
+    }
+    this._disposable = null;
+  }
+
+  // `context` is upstream's `Window | typeof globalThis` (default globalThis): absent uses the
+  // global setInterval, otherwise `context.setInterval`.
+  void cancelAndSet(func()->void runner, float interval, JsValue? context = null) {
+    if (this._isDisposed) {
+      throw newError("Calling cancelAndSet on a disposed IntervalTimer");
+    }
+    this.cancel();
+    if (context != null) {
+      JsValue ctx = context;
+      JsValue handle = ctx.setInterval(() => {
+        runner();
+      }, interval);
+      this._disposable = toDisposable(() => {
+        ctx.clearInterval(handle);
+        this._disposable = null;
+      });
+    } else {
+      JsValue handle = hostInterval(() => {
+        runner();
+      }, interval);
+      this._disposable = toDisposable(() => {
+        cancelInterval(handle);
+        this._disposable = null;
+      });
+    }
+  }
+
+  override void dispose() {
+    this.cancel();
+    this._isDisposed = true;
+  }
+}

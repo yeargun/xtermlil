@@ -1,0 +1,281 @@
+// Port of src/common/parser/Params.ts.
+// - `static fromArray` is the module function `Params_fromArray(JsValue)` (ParamsArray is a host array:
+//   `[1, 2, [3, 4], 5]`); `toArray()` returns such a host array (JsValue) for the public API.
+// - `getSubParamsAll()` returns `Map<int, Int32Array>` instead of a `{[idx]: Int32Array}` object.
+import { isArray, newError } from "../Host";
+
+const int MAX_VALUE = 0x7FFFFFFF;
+const int MAX_SUBPARAMS = 256;
+
+/**
+ * Params storage class.
+ * This type is used by the parser to accumulate sequence parameters and sub parameters
+ * and transmit them to the input handler actions.
+ *
+ * NOTES:
+ *  - params object for action handlers is borrowed, use `.toArray` or `.clone` to get a copy
+ *  - never read beyond `params.length - 1` (likely to contain arbitrary data)
+ *  - `.getSubParams` returns a borrowed typed array, use `.getSubParamsAll` for cloned sub params
+ *  - hardcoded limitations:
+ *    - max. value for a single (sub) param is 2^31 - 1 (greater values are clamped to that)
+ *    - max. 256 sub params possible
+ *    - negative values are not allowed beside -1 (placeholder for default value)
+ *
+ * About ZDM (Zero Default Mode):
+ * ZDM is not orchestrated by this class. If the parser is in ZDM,
+ * it should add 0 for empty params, otherwise -1. This does not apply
+ * to subparams, empty subparams should always be added with -1.
+ */
+export class Params {
+  int maxLength;
+  int maxSubParamsLength;
+  // params store and length
+  Int32Array params;
+  int length;
+
+  // sub params store and length
+  Int32Array _subParams;
+  int _subParamsLength;
+
+  // sub params offsets from param: param idx --> [start, end] offset
+  Uint16Array _subParamsIdx;
+  bool _rejectDigits;
+  bool _rejectSubDigits;
+  bool _digitIsSub;
+
+  /**
+   * @param maxLength max length of storable parameters
+   * @param maxSubParamsLength max length of storable sub parameters
+   */
+  init(int maxLength = 32, int maxSubParamsLength = 32) {
+    if (maxSubParamsLength > MAX_SUBPARAMS) {
+      throw newError("maxSubParamsLength must not be greater than 256");
+    }
+    this.maxLength = maxLength;
+    this.maxSubParamsLength = maxSubParamsLength;
+    this.params = new Int32Array(maxLength);
+    this.length = 0;
+    this._subParams = new Int32Array(maxSubParamsLength);
+    this._subParamsLength = 0;
+    this._subParamsIdx = new Uint16Array(maxLength);
+    this._rejectDigits = false;
+    this._rejectSubDigits = false;
+    this._digitIsSub = false;
+  }
+
+  /**
+   * Clone object.
+   */
+  Params clone() {
+    Params newParams = new Params(this.maxLength, this.maxSubParamsLength);
+    newParams.params.set(this.params, 0);
+    newParams.length = this.length;
+    newParams._subParams.set(this._subParams, 0);
+    newParams._subParamsLength = this._subParamsLength;
+    newParams._subParamsIdx.set(this._subParamsIdx, 0);
+    newParams._rejectDigits = this._rejectDigits;
+    newParams._rejectSubDigits = this._rejectSubDigits;
+    newParams._digitIsSub = this._digitIsSub;
+    return newParams;
+  }
+
+  /**
+   * Get a JS array representation of the current parameters and sub parameters.
+   * The array is structured as follows:
+   *    sequence: "1;2:3:4;5::6"
+   *    array   : [1, 2, [3, 4], 5, [-1, 6]]
+   */
+  JsValue toArray() {
+    JsValue[] res = [];
+    for (int i = 0; i < this.length; ++i) {
+      res.push(this.params[i] as JsValue);
+      int start = this._subParamsIdx[i] >> 8;
+      int end = this._subParamsIdx[i] & 0xFF;
+      if (end - start > 0) {
+        int[] sub = [];
+        for (int k = start; k < end; ++k) {
+          sub.push(this._subParams[k]);
+        }
+        res.push(sub as JsValue);
+      }
+    }
+    return res as JsValue;
+  }
+
+  /**
+   * Reset to initial empty state.
+   */
+  void reset() {
+    this.length = 0;
+    this._subParamsLength = 0;
+    this._rejectDigits = false;
+    this._rejectSubDigits = false;
+    this._digitIsSub = false;
+  }
+
+  /**
+   * Reset and add 0 as first param (ZDM).
+   */
+  void resetZdm() {
+    this.length = 1;
+    this._subParamsLength = 0;
+    this._rejectDigits = false;
+    this._rejectSubDigits = false;
+    this._digitIsSub = false;
+    this._subParamsIdx[0] = 0;
+    this.params[0] = 0;
+  }
+
+  /**
+   * Add a parameter value.
+   * `Params` only stores up to `maxLength` parameters, any later
+   * parameter will be ignored.
+   * Note: VT devices only stored up to 16 values, xterm seems to
+   * store up to 30.
+   * (An int cannot exceed MAX_VALUE; host values are clamped in Params_fromArray.)
+   */
+  void addParam(int value) {
+    this._digitIsSub = false;
+    if (this.length >= this.maxLength) {
+      this._rejectDigits = true;
+      return;
+    }
+    if (value < -1) {
+      throw newError("values less than -1 are not allowed");
+    }
+    this._subParamsIdx[this.length] = this._subParamsLength << 8 | this._subParamsLength;
+    this.params[this.length] = value;
+    this.length++;
+  }
+
+  /**
+   * Add a sub parameter value.
+   * The sub parameter is automatically associated with the last parameter value.
+   * Thus it is not possible to add a subparameter without any parameter added yet.
+   * `Params` only stores up to `maxSubParamsLength` sub parameters, any later
+   * sub parameter will be ignored.
+   */
+  void addSubParam(int value) {
+    this._digitIsSub = true;
+    if (this.length == 0) {
+      return;
+    }
+    if (this._rejectDigits || this._subParamsLength >= this.maxSubParamsLength) {
+      this._rejectSubDigits = true;
+      return;
+    }
+    if (value < -1) {
+      throw newError("values less than -1 are not allowed");
+    }
+    this._subParams[this._subParamsLength] = value;
+    this._subParamsLength++;
+    this._subParamsIdx[this.length - 1]++;
+  }
+
+  /**
+   * Whether parameter at index `idx` has sub parameters.
+   */
+  bool hasSubParams(int idx) {
+    return ((this._subParamsIdx[idx] & 0xFF) - (this._subParamsIdx[idx] >> 8) > 0);
+  }
+
+  /**
+   * Return sub parameters for parameter at index `idx`.
+   * Note: The values are borrowed, thus you need to copy
+   * the values if you need to hold them in nonlocal scope.
+   */
+  Int32Array? getSubParams(int idx) {
+    int start = this._subParamsIdx[idx] >> 8;
+    int end = this._subParamsIdx[idx] & 0xFF;
+    if (end - start > 0) {
+      return this._subParams.subarray(start, end);
+    }
+    return null;
+  }
+
+  /**
+   * Return all sub parameters as {idx: subparams} mapping.
+   * Note: The values are not borrowed.
+   */
+  Map<int, Int32Array> getSubParamsAll() {
+    Map<int, Int32Array> result = new Map();
+    for (int i = 0; i < this.length; ++i) {
+      int start = this._subParamsIdx[i] >> 8;
+      int end = this._subParamsIdx[i] & 0xFF;
+      if (end - start > 0) {
+        result.set(i, this._subParams.slice(start, end));
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Add a single digit value to current parameter.
+   * This is used by the parser to account digits on a char by char basis.
+   */
+  void addDigit(int value) {
+    if (this._rejectDigits) {
+      return;
+    }
+    int length = 0;
+    if (this._digitIsSub) {
+      length = this._subParamsLength;
+    } else {
+      length = this.length;
+    }
+    if (length == 0 || (this._digitIsSub && this._rejectSubDigits)) {
+      return;
+    }
+    Int32Array store = this.params;
+    if (this._digitIsSub) {
+      store = this._subParams;
+    }
+    int cur = store[length - 1];
+    if (cur != -1) {
+      // Math.min(cur * 10 + value, MAX_VALUE) without leaving int32
+      if (cur > 214748364 || (cur == 214748364 && value > 7)) {
+        store[length - 1] = MAX_VALUE;
+      } else {
+        store[length - 1] = cur * 10 + value;
+      }
+    } else {
+      store[length - 1] = value;
+    }
+  }
+}
+
+int _clampHostValue(JsValue v) {
+  float f = v as float;
+  if (f > 2147483647.0) {
+    return MAX_VALUE;
+  }
+  return f.toInt();
+}
+
+/**
+ * Create a `Params` type from JS array representation.
+ */
+export Params Params_fromArray(JsValue values) {
+  Params params = new Params();
+  int n = values.length.toInt();
+  if (n == 0) {
+    return params;
+  }
+  // skip leading sub params
+  int i = 0;
+  if (isArray(values[0])) {
+    i = 1;
+  }
+  for (; i < n; ++i) {
+    JsValue value = values[i];
+    if (isArray(value)) {
+      int m = value.length.toInt();
+      for (int k = 0; k < m; ++k) {
+        params.addSubParam(_clampHostValue(value[k]));
+      }
+    } else {
+      params.addParam(_clampHostValue(value));
+    }
+  }
+  return params;
+}

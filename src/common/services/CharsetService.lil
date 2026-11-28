@@ -1,0 +1,43 @@
+// Port of src/common/services/CharsetService.ts.
+// ICharset (upstream `{ [key: string]: string | undefined }`) is `Map<string, string>`; "no charset" is null.
+// Getter as method: charsets().
+
+export class CharsetService {
+  Map<string, string>? charset = null;
+  int glevel = 0;
+
+  (Map<string, string>?)[] _charsets = [];
+
+  (Map<string, string>?)[] charsets() {
+    return this._charsets;
+  }
+
+  void reset() {
+    this.charset = null;
+    this._charsets = [];
+    this.glevel = 0;
+  }
+
+  void setgLevel(int g) {
+    this.glevel = g;
+    this.charset = this._get(g);
+  }
+
+  void setgCharset(int g, Map<string, string>? charset) {
+    // upstream writes `_charsets[g]` (a sparse JS array): grow with holes (null) first
+    while (this._charsets.length <= g) {
+      this._charsets.push(null);
+    }
+    this._charsets[g] = charset;
+    if (this.glevel == g) {
+      this.charset = charset;
+    }
+  }
+
+  Map<string, string>? _get(int g) {
+    if (g < 0 || g >= this._charsets.length) {
+      return null;
+    }
+    return this._charsets[g];
+  }
+}

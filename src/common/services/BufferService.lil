@@ -1,0 +1,171 @@
+// Port of src/common/services/BufferService.ts. DI and logService are dropped; constructed as
+// `new BufferService(optionsService)`. Getter as method: buffer().
+import { Disposable, IDisposable } from "../Lifecycle";
+import { Emitter } from "../Event";
+import { imin, imax } from "../Host";
+import { AttributeData } from "../buffer/AttributeData";
+import { BufferLine } from "../buffer/BufferLine";
+import { Buffer } from "../buffer/Buffer";
+import { BufferSet, BufferActivateEvent } from "../buffer/BufferSet";
+import { OptionsService } from "./OptionsService";
+
+// BufferServiceConstants
+export const int MINIMUM_COLS = 2; // Less than 2 can mess with wide chars
+export const int MINIMUM_ROWS = 1;
+
+export class IBufferResizeEvent {
+  int cols;
+  int rows;
+  bool colsChanged;
+  bool rowsChanged;
+  init(int cols, int rows, bool colsChanged, bool rowsChanged) {
+    this.cols = cols;
+    this.rows = rows;
+    this.colsChanged = colsChanged;
+    this.rowsChanged = rowsChanged;
+  }
+}
+
+export class BufferService extends Disposable {
+  int cols;
+  int rows;
+  BufferSet buffers;
+  // Whether the user is scrolling (locks the scroll position)
+  bool isUserScrolling = false;
+
+  Emitter<IBufferResizeEvent> _onResize;
+  func(func(IBufferResizeEvent)->void)->IDisposable onResize;
+  Emitter<int> _onScroll;
+  func(func(int)->void)->IDisposable onScroll;
+
+  // A line to clone/copy from for new blank lines
+  BufferLine? _cachedBlankLine = null;
+
+  init(OptionsService optionsService) {
+    super();
+    this._onResize = new Emitter();
+    this._register(this._onResize);
+    this.onResize = this._onResize.event;
+    this._onScroll = new Emitter();
+    this._register(this._onScroll);
+    this.onScroll = this._onScroll.event;
+    this.cols = imax(optionsService.rawOptions.cols, MINIMUM_COLS);
+    this.rows = imax(optionsService.rawOptions.rows, MINIMUM_ROWS);
+    this.buffers = new BufferSet(optionsService, this);
+    this._register(this.buffers);
+    this._register(this.buffers.onBufferActivate((BufferActivateEvent e) => {
+      this._onScroll.fire(e.activeBuffer.ydisp);
+    }));
+  }
+
+  Buffer buffer() {
+    return this.buffers.active();
+  }
+
+  void resize(int cols, int rows) {
+    bool colsChanged = this.cols != cols;
+    bool rowsChanged = this.rows != rows;
+    this.cols = cols;
+    this.rows = rows;
+    this.buffers.resize(cols, rows);
+    this._onResize.fire(new IBufferResizeEvent(cols, rows, colsChanged, rowsChanged));
+  }
+
+  void reset() {
+    this.buffers.reset();
+    this.isUserScrolling = false;
+  }
+
+  // Scroll the terminal down 1 row, creating a blank line.
+  void scroll(AttributeData eraseAttr, bool isWrapped = false) {
+    Buffer buffer = this.buffer();
+
+    BufferLine newLine = this._blankLineFor(buffer, eraseAttr, isWrapped);
+
+    int topRow = buffer.ybase + buffer.scrollTop;
+    int bottomRow = buffer.ybase + buffer.scrollBottom;
+
+    if (buffer.scrollTop == 0) {
+      // Determine whether the buffer is going to be trimmed after insertion.
+      bool willBufferBeTrimmed = buffer.lines.isFull();
+
+      // Insert the line using the fastest method
+      if (bottomRow == buffer.lines.length - 1) {
+        if (willBufferBeTrimmed) {
+          buffer.lines.recycle().copyFrom(newLine, true);
+        } else {
+          buffer.lines.push(newLine.clone(true));
+        }
+      } else {
+        buffer.lines.splice(bottomRow + 1, 0, newLine.clone(true));
+      }
+
+      // Only adjust ybase and ydisp when the buffer is not trimmed
+      if (!willBufferBeTrimmed) {
+        buffer.ybase++;
+        // Only scroll the ydisp with ybase if the user has not scrolled up
+        if (!this.isUserScrolling) {
+          buffer.ydisp++;
+        }
+      } else {
+        // When the buffer is full and the user has scrolled up, keep the text stable unless
+        // ydisp is right at the top
+        if (this.isUserScrolling) {
+          buffer.ydisp = imax(buffer.ydisp - 1, 0);
+        }
+      }
+    } else {
+      // scrollTop is non-zero which means no line will be going to the scrollback, instead we
+      // can just shift them in-place.
+      int scrollRegionHeight = bottomRow - topRow + 1; // as it's zero-based
+      buffer.lines.shiftElements(topRow + 1, scrollRegionHeight - 1, -1);
+      buffer.lines.set(bottomRow, newLine.clone(true));
+    }
+
+    // Move the viewport to the bottom of the buffer unless the user is scrolling.
+    if (!this.isUserScrolling) {
+      buffer.ydisp = buffer.ybase;
+    }
+
+    this._onScroll.fire(buffer.ydisp);
+  }
+
+  BufferLine _blankLineFor(Buffer buffer, AttributeData eraseAttr, bool isWrapped) {
+    BufferLine? cached = this._cachedBlankLine;
+    if (cached != null) {
+      if (cached.length == this.cols && cached.getFg(0) == eraseAttr.fg && cached.getBg(0) == eraseAttr.bg) {
+        cached.isWrapped = isWrapped;
+        return cached;
+      }
+    }
+    BufferLine fresh = buffer.getBlankLine(eraseAttr, isWrapped);
+    this._cachedBlankLine = fresh;
+    return fresh;
+  }
+
+  // Scroll the display of the terminal by `disp` lines (negative scrolls up).
+  // `suppressScrollEvent` skips the scroll event (used when the viewport itself scrolled).
+  void scrollLines(int disp, bool suppressScrollEvent = false) {
+    Buffer buffer = this.buffer();
+    if (disp < 0) {
+      if (buffer.ydisp == 0) {
+        return;
+      }
+      this.isUserScrolling = true;
+    } else if (disp + buffer.ydisp >= buffer.ybase) {
+      this.isUserScrolling = false;
+    }
+
+    int oldYdisp = buffer.ydisp;
+    buffer.ydisp = imax(imin(buffer.ydisp + disp, buffer.ybase), 0);
+
+    // No change occurred, don't trigger scroll/refresh
+    if (oldYdisp == buffer.ydisp) {
+      return;
+    }
+
+    if (!suppressScrollEvent) {
+      this._onScroll.fire(buffer.ydisp);
+    }
+  }
+}

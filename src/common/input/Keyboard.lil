@@ -1,0 +1,308 @@
+// Port of src/common/input/Keyboard.ts. Also holds KeyboardResultType and IKeyboardResult from
+// upstream common/Types.ts (as KeyboardResultType const shape and KeyboardResult class).
+//
+// evaluateKeyboardEvent takes the DOM KeyboardEvent (or any object with keyCode, key, code,
+// shiftKey, altKey, ctrlKey, metaKey) as JsValue and returns a KeyboardResult.
+import { C0 } from "../data/EscapeSequences";
+import { charFromCode } from "../Host";
+
+export shape KeyboardResultTypeT {
+  data int SEND_KEY;
+  data int SELECT_ALL;
+  data int PAGE_UP;
+  data int PAGE_DOWN;
+}
+export const KeyboardResultTypeT KeyboardResultType = KeyboardResultTypeT{
+  SEND_KEY: 0,
+  SELECT_ALL: 1,
+  PAGE_UP: 2,
+  PAGE_DOWN: 3
+};
+
+// upstream IKeyboardResult; `key` absent where upstream has undefined.
+export class KeyboardResult {
+  int type = 0;
+  // Whether to cancel event propagation.
+  bool cancel = false;
+  // The new key event to emit.
+  string? key = null;
+
+  init() { }
+}
+
+// reg + shift key mappings for digits and special chars: keyCode -> [regular, shifted]
+Map<int, string[]> KEYCODE_KEY_MAPPINGS = new Map();
+
+void _initMappings() {
+  // digits 0-9
+  KEYCODE_KEY_MAPPINGS.set(48, ["0", ")"]);
+  KEYCODE_KEY_MAPPINGS.set(49, ["1", "!"]);
+  KEYCODE_KEY_MAPPINGS.set(50, ["2", "@"]);
+  KEYCODE_KEY_MAPPINGS.set(51, ["3", "#"]);
+  KEYCODE_KEY_MAPPINGS.set(52, ["4", "$"]);
+  KEYCODE_KEY_MAPPINGS.set(53, ["5", "%"]);
+  KEYCODE_KEY_MAPPINGS.set(54, ["6", "^"]);
+  KEYCODE_KEY_MAPPINGS.set(55, ["7", "&"]);
+  KEYCODE_KEY_MAPPINGS.set(56, ["8", "*"]);
+  KEYCODE_KEY_MAPPINGS.set(57, ["9", "("]);
+  // special chars
+  KEYCODE_KEY_MAPPINGS.set(186, [";", ":"]);
+  KEYCODE_KEY_MAPPINGS.set(187, ["=", "+"]);
+  KEYCODE_KEY_MAPPINGS.set(188, [",", "<"]);
+  KEYCODE_KEY_MAPPINGS.set(189, ["-", "_"]);
+  KEYCODE_KEY_MAPPINGS.set(190, [".", ">"]);
+  KEYCODE_KEY_MAPPINGS.set(191, ["/", "?"]);
+  KEYCODE_KEY_MAPPINGS.set(192, ["`", "~"]);
+  KEYCODE_KEY_MAPPINGS.set(219, ["[", "{"]);
+  KEYCODE_KEY_MAPPINGS.set(220, ["\\", "|"]);
+  KEYCODE_KEY_MAPPINGS.set(221, ["]", "}"]);
+  KEYCODE_KEY_MAPPINGS.set(222, ["'", "\""]);
+}
+_initMappings();
+
+bool _flag(JsValue ev, string name) {
+  return ev[name].truthy();
+}
+
+string _str(JsValue ev, string name) {
+  JsValue v = ev[name];
+  if (v.truthy()) {
+    return v as string;
+  }
+  return "";
+}
+
+// `modifiers ? ESC + prefix + (modifiers + 1) + final : ESC + plain`
+string _modKey(int modifiers, string prefix, string final, string plain) {
+  if (modifiers != 0) {
+    return C0.ESC + prefix + (modifiers + 1).toString() + final;
+  }
+  return C0.ESC + plain;
+}
+
+// Cursor keys: modifiers win, then application cursor mode (SS3), else CSI.
+string _cursorKey(int modifiers, bool applicationCursorMode, string final) {
+  if (modifiers != 0) {
+    return C0.ESC + "[1;" + (modifiers + 1).toString() + final;
+  } else if (applicationCursorMode) {
+    return C0.ESC + "O" + final;
+  }
+  return C0.ESC + "[" + final;
+}
+
+export KeyboardResult evaluateKeyboardEvent(JsValue ev, bool applicationCursorMode, bool isMac, bool macOptionIsMeta) {
+  KeyboardResult result = new KeyboardResult();
+  bool shiftKey = _flag(ev, "shiftKey");
+  bool altKey = _flag(ev, "altKey");
+  bool ctrlKey = _flag(ev, "ctrlKey");
+  bool metaKey = _flag(ev, "metaKey");
+  int keyCode = if (ev["keyCode"].truthy()) { (ev["keyCode"] as float).toInt() } else { 0 };
+  string evKey = _str(ev, "key");
+  string evCode = _str(ev, "code");
+
+  int modifiers = 0;
+  if (shiftKey) {
+    modifiers = modifiers | 1;
+  }
+  if (altKey) {
+    modifiers = modifiers | 2;
+  }
+  if (ctrlKey) {
+    modifiers = modifiers | 4;
+  }
+  if (metaKey) {
+    modifiers = modifiers | 8;
+  }
+
+  if (keyCode == 0) {
+    string final = "";
+    if (evKey == "UIKeyInputUpArrow") {
+      final = "A";
+    } else if (evKey == "UIKeyInputLeftArrow") {
+      final = "D";
+    } else if (evKey == "UIKeyInputRightArrow") {
+      final = "C";
+    } else if (evKey == "UIKeyInputDownArrow") {
+      final = "B";
+    }
+    if (final.length > 0) {
+      result.key = if (applicationCursorMode) { C0.ESC + "O" + final } else { C0.ESC + "[" + final };
+    }
+  } else if (keyCode == 8) {
+    // backspace: ^H or ^?
+    string k = if (ctrlKey) { "\b" } else { C0.DEL };
+    if (altKey) {
+      k = C0.ESC + k;
+    }
+    result.key = k;
+  } else if (keyCode == 9) {
+    // tab
+    if (shiftKey) {
+      result.key = C0.ESC + "[Z";
+    } else {
+      result.key = C0.HT;
+      result.cancel = true;
+    }
+  } else if (keyCode == 13) {
+    // return/enter
+    if (evKey == "c" && ctrlKey) {
+      // HACK: Safari on iPad, iOS, AppleVisionPro sends key 13 when typing ctrl-c on hardware
+      // keyboard
+      result.key = C0.ETX;
+    } else {
+      result.key = if (altKey) { C0.ESC + C0.CR } else { C0.CR };
+    }
+    result.cancel = true;
+  } else if (keyCode == 27) {
+    // escape
+    result.key = if (altKey) { C0.ESC + C0.ESC } else { C0.ESC };
+    result.cancel = true;
+  } else if (keyCode == 37) {
+    // left-arrow
+    if (!metaKey) {
+      result.key = _cursorKey(modifiers, applicationCursorMode, "D");
+    }
+  } else if (keyCode == 39) {
+    // right-arrow
+    if (!metaKey) {
+      result.key = _cursorKey(modifiers, applicationCursorMode, "C");
+    }
+  } else if (keyCode == 38) {
+    // up-arrow
+    if (!metaKey) {
+      result.key = _cursorKey(modifiers, applicationCursorMode, "A");
+    }
+  } else if (keyCode == 40) {
+    // down-arrow
+    if (!metaKey) {
+      result.key = _cursorKey(modifiers, applicationCursorMode, "B");
+    }
+  } else if (keyCode == 45) {
+    // insert: <Ctrl> or <Shift> + <Insert> are used to copy-paste on some systems.
+    if (!shiftKey && !ctrlKey) {
+      result.key = C0.ESC + "[2~";
+    }
+  } else if (keyCode == 46) {
+    // delete
+    result.key = _modKey(modifiers, "[3;", "~", "[3~");
+  } else if (keyCode == 36) {
+    // home
+    result.key = _cursorKey(modifiers, applicationCursorMode, "H");
+  } else if (keyCode == 35) {
+    // end
+    result.key = _cursorKey(modifiers, applicationCursorMode, "F");
+  } else if (keyCode == 33) {
+    // page up
+    if (shiftKey) {
+      result.type = KeyboardResultType.PAGE_UP;
+    } else if (ctrlKey) {
+      result.key = C0.ESC + "[5;" + (modifiers + 1).toString() + "~";
+    } else {
+      result.key = C0.ESC + "[5~";
+    }
+  } else if (keyCode == 34) {
+    // page down
+    if (shiftKey) {
+      result.type = KeyboardResultType.PAGE_DOWN;
+    } else if (ctrlKey) {
+      result.key = C0.ESC + "[6;" + (modifiers + 1).toString() + "~";
+    } else {
+      result.key = C0.ESC + "[6~";
+    }
+  } else if (keyCode == 112) {
+    // F1-F12
+    result.key = _modKey(modifiers, "[1;", "P", "OP");
+  } else if (keyCode == 113) {
+    result.key = _modKey(modifiers, "[1;", "Q", "OQ");
+  } else if (keyCode == 114) {
+    result.key = _modKey(modifiers, "[1;", "R", "OR");
+  } else if (keyCode == 115) {
+    result.key = _modKey(modifiers, "[1;", "S", "OS");
+  } else if (keyCode == 116) {
+    result.key = _modKey(modifiers, "[15;", "~", "[15~");
+  } else if (keyCode == 117) {
+    result.key = _modKey(modifiers, "[17;", "~", "[17~");
+  } else if (keyCode == 118) {
+    result.key = _modKey(modifiers, "[18;", "~", "[18~");
+  } else if (keyCode == 119) {
+    result.key = _modKey(modifiers, "[19;", "~", "[19~");
+  } else if (keyCode == 120) {
+    result.key = _modKey(modifiers, "[20;", "~", "[20~");
+  } else if (keyCode == 121) {
+    result.key = _modKey(modifiers, "[21;", "~", "[21~");
+  } else if (keyCode == 122) {
+    result.key = _modKey(modifiers, "[23;", "~", "[23~");
+  } else if (keyCode == 123) {
+    result.key = _modKey(modifiers, "[24;", "~", "[24~");
+  } else {
+    // a-z and space
+    if (ctrlKey && !shiftKey && !altKey && !metaKey) {
+      if (keyCode >= 65 && keyCode <= 90) {
+        result.key = charFromCode(keyCode - 64);
+      } else if (keyCode == 32) {
+        result.key = C0.NUL;
+      } else if (keyCode >= 51 && keyCode <= 55) {
+        // escape, file sep, group sep, record sep, unit sep
+        result.key = charFromCode(keyCode - 51 + 27);
+      } else if (keyCode == 56) {
+        result.key = C0.DEL;
+      } else if (evKey == "/") {
+        result.key = C0.US; // https://github.com/xtermjs/xterm.js/issues/5457
+      } else if (keyCode == 219) {
+        result.key = C0.ESC;
+      } else if (keyCode == 220) {
+        result.key = C0.FS;
+      } else if (keyCode == 221) {
+        result.key = C0.GS;
+      }
+    } else if ((!isMac || macOptionIsMeta) && altKey && !metaKey) {
+      // On macOS this is a third level shift when !macOptionIsMeta. Use <Esc> instead.
+      string[]? keyMapping = KEYCODE_KEY_MAPPINGS.get(keyCode);
+      string mapped = "";
+      if (keyMapping != null) {
+        mapped = if (!shiftKey) { keyMapping[0] } else { keyMapping[1] };
+      }
+      if (mapped.length > 0) {
+        result.key = C0.ESC + mapped;
+      } else if (keyCode >= 65 && keyCode <= 90) {
+        int code = if (ctrlKey) { keyCode - 64 } else { keyCode + 32 };
+        string keyString = charFromCode(code);
+        if (shiftKey) {
+          keyString = keyString.toUpperCase();
+        }
+        result.key = C0.ESC + keyString;
+      } else if (keyCode == 32) {
+        result.key = C0.ESC + (if (ctrlKey) { C0.NUL } else { " " });
+      } else if (evKey == "Dead" && evCode.startsWith("Key")) {
+        // Reference: https://github.com/xtermjs/xterm.js/issues/3725
+        // Alt will produce a "dead key" (initiate composition) with some of the letters in US
+        // layout (e.g. N/E/U). It's safe to match against Key* since no other `code` values
+        // begin with "Key".
+        string keyString = evCode.slice(3, 4);
+        if (!shiftKey) {
+          keyString = keyString.toLowerCase();
+        }
+        result.key = C0.ESC + keyString;
+        result.cancel = true;
+      }
+    } else if (isMac && !altKey && !ctrlKey && !shiftKey && metaKey) {
+      if (keyCode == 65) { // cmd + a
+        result.type = KeyboardResultType.SELECT_ALL;
+      }
+    } else if (evKey.length > 0 && !ctrlKey && !altKey && !metaKey && keyCode >= 48 && evKey.length == 1) {
+      // Include only keys that result in a _single_ character; don't include num lock,
+      // volume up, etc.
+      result.key = evKey;
+    } else if (evKey.length > 0 && ctrlKey && shiftKey) {
+      if (evCode == "Minus") {
+        result.key = C0.US; // ^_ (Ctrl+Shift+-_
+      } else if (evCode == "Digit2") {
+        result.key = C0.NUL; // ^@ (Ctrl+Shift+2)
+      } else if (evCode == "Digit6") {
+        result.key = C0.RS; // ^^ (Ctrl+Shift+6)
+      }
+    }
+  }
+
+  return result;
+}

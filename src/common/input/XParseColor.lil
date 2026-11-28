@@ -1,0 +1,84 @@
+// Port of src/common/input/XParseColor.ts. Colors are `int[]` [r, g, b] (upstream
+// `[number, number, number]`), absent where upstream returns undefined.
+
+extern float parseInt(string s, int radix);
+
+const string RGB_REX = "^([\\da-f])\\/([\\da-f])\\/([\\da-f])$|^([\\da-f]{2})\\/([\\da-f]{2})\\/([\\da-f]{2})$|^([\\da-f]{3})\\/([\\da-f]{3})\\/([\\da-f]{3})$|^([\\da-f]{4})\\/([\\da-f]{4})\\/([\\da-f]{4})$";
+const string HASH_REX = "^[\\da-f]+$";
+
+// `m[a] || m[b] || m[c] || m[d]` on a match array.
+string _firstGroup(JsValue m, int a, int b, int c, int d) {
+  if (m[a].truthy()) {
+    return m[a] as string;
+  }
+  if (m[b].truthy()) {
+    return m[b] as string;
+  }
+  if (m[c].truthy()) {
+    return m[c] as string;
+  }
+  return m[d] as string;
+}
+
+int _scale(JsValue m, int a, float base) {
+  return (parseInt(_firstGroup(m, a, a + 3, a + 6, a + 9), 16) / base * 255).round().toInt();
+}
+
+// Parse color spec to RGB values (8 bit per channel). See `man xparsecolor`.
+// Supported formats:
+// - rgb:<red>/<green>/<blue> with <red>, <green>, <blue> in h | hh | hhh | hhhh
+// - #RGB, #RRGGBB, #RRRGGGBBB, #RRRRGGGGBBBB
+// All other formats like rgbi: or device-independent string specifications with float numbering
+// are not supported.
+export int[]? parseColor(string data) {
+  if (data.length == 0) {
+    return null;
+  }
+  string low = data.toLowerCase();
+  if (low.startsWith("rgb:")) {
+    low = low.slice(4);
+    JsValue m = (low as JsValue).match(new Regex(RGB_REX, ""));
+    if (m.truthy()) {
+      float base = if (m[1].truthy()) { 15.0 } else { if (m[4].truthy()) { 255.0 } else { if (m[7].truthy()) { 4095.0 } else { 65535.0 } } };
+      return [
+        _scale(m, 1, base),
+        _scale(m, 2, base),
+        _scale(m, 3, base)
+      ];
+    }
+  } else if (low.startsWith("#")) {
+    low = low.slice(1);
+    int len = low.length;
+    if (new Regex(HASH_REX, "").test(low) && (len == 3 || len == 6 || len == 9 || len == 12)) {
+      int adv = len / 3;
+      int[] result = [0, 0, 0];
+      for (int i = 0; i < 3; ++i) {
+        int c = parseInt(low.slice(adv * i, adv * i + adv), 16).toInt();
+        result[i] = if (adv == 1) { c << 4 } else { if (adv == 2) { c } else { if (adv == 3) { c >> 4 } else { c >> 8 } } };
+      }
+      return result;
+    }
+  }
+  return null;
+}
+
+string _pad(int n, int bits) {
+  string s = n.toString(16);
+  string s2 = if (s.length < 2) { "0" + s } else { s };
+  if (bits == 4) {
+    return s.charAt(0);
+  } else if (bits == 8) {
+    return s2;
+  } else if (bits == 12) {
+    return (s2 + s2).slice(0, 3);
+  }
+  return s2 + s2;
+}
+
+// Convert a given color to rgb:../../.. string of `bits` depth.
+export string toRgbString(int[] color, int bits = 16) {
+  int r = color[0];
+  int g = color[1];
+  int b = color[2];
+  return "rgb:" + _pad(r, bits) + "/" + _pad(g, bits) + "/" + _pad(b, bits);
+}

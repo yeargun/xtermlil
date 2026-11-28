@@ -1,0 +1,289 @@
+// Port of src/common/input/WriteBuffer.ts.
+//
+// The action (upstream `(data: string | Uint8Array, promiseResult?: boolean) => void | Promise<boolean>`,
+// what CoreTerminal passes: `InputHandler.parse(data, promiseResult)`) has the type
+//   func(string|Uint8Array, bool?)->JsValue
+// It returns `undefined` for a completed (sync) parse, or a host Promise<boolean> when an async
+// handler paused the parser: WriteBuffer then waits on it and resumes with the resolved value as
+// `promiseResult`. `promiseResult` is absent on flushSync/writeSync calls (as upstream passes none).
+import { Disposable, IDisposable, toDisposable } from "../Lifecycle";
+import { VoidEmitter } from "../Event";
+import { TimeoutTimer } from "../Async";
+import { microtask, newError } from "../Host";
+
+extern class Performance {
+  float now();
+}
+extern Performance performance;
+extern JsValue Promise;
+
+// Safety watermark to avoid memory exhaustion and browser engine crash on fast data input.
+// Enable flow control to avoid this limit and make sure that your backend correctly propagates
+// this to the underlying pty. Set very high as a safety parachute (~50 MB).
+const int DISCARD_WATERMARK = 50000000;
+// The max number of ms to spend on writes before allowing the renderer to catch up with a 0ms
+// setTimeout (< 16 to try to run at 60fps).
+const int WRITE_TIMEOUT_MS = 12;
+// Threshold of max held chunks in the write buffer, that were already processed: a tradeoff
+// between buffer shifts (runtime) and memory held by data no longer used.
+const int WRITE_BUFFER_LENGTH_THRESHOLD = 50;
+
+int _dataLength(string|Uint8Array data) {
+  if (data is string) {
+    return data.length;
+  } else {
+    return data.length;
+  }
+}
+
+export class WriteBuffer extends Disposable {
+  (string|Uint8Array)[] _writeBuffer = [];
+  (func()->void)?[] _callbacks = [];
+  int _pendingData = 0;
+  int _bufferOffset = 0;
+  bool _isSyncWriting = false;
+  int _syncCalls = 0;
+  bool _didUserInput = false;
+
+  TimeoutTimer _innerWriteTimer;
+  VoidEmitter _onWriteParsed;
+  func(func()->void)->IDisposable onWriteParsed;
+
+  func(string|Uint8Array, bool?)->JsValue _action;
+
+  init(func(string|Uint8Array, bool?)->JsValue action) {
+    super();
+    this._action = action;
+    this._innerWriteTimer = new TimeoutTimer();
+    this._register(this._innerWriteTimer);
+    this._onWriteParsed = new VoidEmitter();
+    this._register(this._onWriteParsed);
+    this.onWriteParsed = this._onWriteParsed.event;
+    this._register(toDisposable(() => {
+      this._writeBuffer = [];
+      this._callbacks = [];
+      this._pendingData = 0;
+      this._bufferOffset = 0;
+    }));
+  }
+
+  void handleUserInput() {
+    this._didUserInput = true;
+  }
+
+  // Flushes all pending writes synchronously. This is useful when you need to ensure all queued
+  // data is processed before performing an operation that depends upon everything being parsed
+  // like resize. Note: This is unreliable with async parser handlers as it does not wait for
+  // promises to resolve.
+  void flushSync() {
+    if (this._store.isDisposed()) {
+      return;
+    }
+    // exit early if another sync write loop is active
+    if (this._isSyncWriting) {
+      return;
+    }
+    this._isSyncWriting = true;
+
+    // _innerWrite leaves parsed chunks before _bufferOffset when it yields.
+    bool didProcess = false;
+    while (this._bufferOffset < this._writeBuffer.length) {
+      didProcess = true;
+      this._action(this._writeBuffer[this._bufferOffset], null);
+      (func()->void)? cb = this._callbacks[this._bufferOffset++];
+      if (cb != null) {
+        cb();
+      }
+    }
+
+    // Reset buffer state
+    this._pendingData = 0;
+    this._bufferOffset = 0x7FFFFFFF;
+    this._writeBuffer = [];
+    this._callbacks = [];
+
+    this._isSyncWriting = false;
+    if (didProcess) {
+      this._onWriteParsed.fire();
+    }
+  }
+
+  // @deprecated Unreliable, to be removed soon.
+  void writeSync(string|Uint8Array data, int? maxSubsequentCalls = null) {
+    if (this._store.isDisposed()) {
+      return;
+    }
+    // stop writeSync recursions with maxSubsequentCalls argument. This is dangerous to use as it
+    // will lose the current data chunk and return immediately.
+    if (maxSubsequentCalls != null && this._syncCalls > maxSubsequentCalls) {
+      // comment next line if a whole loop block should only contain x `writeSync` calls
+      // (total flat vs. deep nested limit)
+      this._syncCalls = 0;
+      return;
+    }
+    // append chunk to buffer
+    this._pendingData += _dataLength(data);
+    this._writeBuffer.push(data);
+    this._callbacks.push(null);
+
+    // increase recursion counter
+    this._syncCalls++;
+    // exit early if another writeSync loop is active
+    if (this._isSyncWriting) {
+      return;
+    }
+    this._isSyncWriting = true;
+
+    // force sync processing on pending data chunks to avoid in-band data scrambling; does the same
+    // as innerWrite but without event loop, as single loop steps to not corrupt the loop subject
+    // by another writeSync call triggered from _action.
+    // upstream: while (chunk = this._writeBuffer.shift()) - an empty string chunk ends the loop.
+    while (this._writeBuffer.length > 0) {
+      string|Uint8Array chunk = this._writeBuffer[0];
+      this._writeBuffer.splice(0, 1);
+      if (chunk is string) {
+        if (chunk.length == 0) {
+          break;
+        }
+      }
+      this._action(chunk, null);
+      if (this._callbacks.length > 0) {
+        (func()->void)? cb = this._callbacks[0];
+        this._callbacks.splice(0, 1);
+        if (cb != null) {
+          cb();
+        }
+      }
+    }
+    // reset to avoid reprocessing of chunks with scheduled innerWrite call, stopping scheduled
+    // innerWrite by offset > length condition
+    this._pendingData = 0;
+    this._bufferOffset = 0x7FFFFFFF;
+
+    // allow another writeSync to loop
+    this._isSyncWriting = false;
+    this._syncCalls = 0;
+  }
+
+  void write(string|Uint8Array data, (func()->void)? callback = null) {
+    if (this._store.isDisposed()) {
+      return;
+    }
+    if (this._pendingData > DISCARD_WATERMARK) {
+      throw newError("write data discarded, use flow control to avoid losing data");
+    }
+
+    // schedule chunk processing for next event loop run
+    if (this._writeBuffer.length == 0) {
+      this._bufferOffset = 0;
+
+      // If this is the first write call after the user has done some input, parse it immediately
+      // to minimize input latency, otherwise schedule for the next event
+      if (this._didUserInput) {
+        this._didUserInput = false;
+        this._pendingData += _dataLength(data);
+        this._writeBuffer.push(data);
+        this._callbacks.push(callback);
+        this._innerWrite();
+        return;
+      }
+
+      this._scheduleInnerWrite();
+    }
+
+    this._pendingData += _dataLength(data);
+    this._writeBuffer.push(data);
+    this._callbacks.push(callback);
+  }
+
+  // Inner write call, that enters the sliced chunk processing by timing.
+  //
+  // `lastTime` indicates when the last _innerWrite call had started. It is used to aggregate
+  // async handler execution under a timeout constraint, lowering the redrawing needs: a resolved
+  // handler promise continues in a microtask while under WRITE_TIMEOUT_MS since `lastTime`,
+  // otherwise behind a 0ms setTimeout.
+  //
+  // `promiseResult` is the resolved value of an async handler. It gets carried forward through all
+  // saved stack states of the paused parser for proper continuation.
+  // For pure sync code `lastTime` and `promiseResult` have no meaning.
+  void _scheduleInnerWrite(float lastTime = 0, bool promiseResult = true) {
+    if (this._store.isDisposed()) {
+      return;
+    }
+    this._innerWriteTimer.cancelAndSet(() => this._innerWrite(lastTime, promiseResult), 0);
+  }
+
+  void _innerWrite(float lastTime = 0, bool promiseResult = true) {
+    if (this._store.isDisposed()) {
+      return;
+    }
+    float startTime = if (lastTime != 0) { lastTime } else { performance.now() };
+    while (this._writeBuffer.length > this._bufferOffset) {
+      string|Uint8Array data = this._writeBuffer[this._bufferOffset];
+      JsValue result = this._action(data, promiseResult);
+      if (result.truthy()) {
+        // A promise: re-schedule the continuation as thenable on the promise and exit right away.
+        // Input processing blocks at the current chunk; the exact position within it is kept by
+        // the saved stack of InputHandler and EscapeSequenceParser, which resume from it with the
+        // resolved value passed back as `promiseResult`. Exceptions in async handlers are logged
+        // async (rethrown in a microtask) and do not interrupt input processing (continues with
+        // the next handler at the current position, resolving `false`).
+        //
+        // If a promise takes long to resolve, continuation goes behind setTimeout so that at
+        // least a screen update can happen as we gain control (favors FPS over throughput).
+        func(bool)->void continuation = (bool r) => {
+          if (this._store.isDisposed()) {
+            return;
+          }
+          if (performance.now() - startTime >= WRITE_TIMEOUT_MS) {
+            this._scheduleInnerWrite(0, r);
+          } else {
+            this._innerWrite(startTime, r);
+          }
+        };
+
+        // Handle exceptions synchronously to current band position:
+        // 1. spawn a single microtask which we allow to throw hard
+        // 2. spawn a promise immediately resolving to `false`
+        // (executed on the same queue, thus properly aligned before continuation happens)
+        result["catch"]((JsValue err) => {
+          microtask(() => {
+            throw err;
+          });
+          return Promise.resolve(false);
+        }).then((JsValue r) => {
+          continuation(r as bool);
+        });
+        return;
+      }
+
+      // Retire the chunk before its callback can synchronously flush the remaining queue.
+      (func()->void)? cb = this._callbacks[this._bufferOffset];
+      this._bufferOffset++;
+      this._pendingData -= _dataLength(data);
+      if (cb != null) {
+        cb();
+      }
+
+      if (performance.now() - startTime >= WRITE_TIMEOUT_MS) {
+        break;
+      }
+    }
+    if (this._writeBuffer.length > this._bufferOffset) {
+      // Allow renderer to catch up before processing the next batch; trim already processed
+      // chunks if we are above threshold
+      if (this._bufferOffset > WRITE_BUFFER_LENGTH_THRESHOLD) {
+        this._writeBuffer = this._writeBuffer.slice(this._bufferOffset);
+        this._callbacks = this._callbacks.slice(this._bufferOffset);
+        this._bufferOffset = 0;
+      }
+      this._scheduleInnerWrite();
+    } else {
+      this._writeBuffer = [];
+      this._callbacks = [];
+      this._pendingData = 0;
+      this._bufferOffset = 0;
+    }
+    this._onWriteParsed.fire();
+  }
+}

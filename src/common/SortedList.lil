@@ -1,0 +1,240 @@
+// Port of src/common/SortedList.ts. logService is dropped; keys are ints (line numbers).
+// `values()` returns a copy of the array (upstream: an iterator over a copy).
+// Upstream sorts batches with Array.sort; here a stable merge sort does the same.
+import { TaskQueue, newIdleTaskQueue } from "./TaskQueue";
+
+// Stable merge sort of `a` by key, in place, using `tmp` as scratch.
+void _mergeSortByKey<T>(T[] a, T[] tmp, int lo, int hi, func(T)->int key) {
+  if (hi - lo < 2) {
+    return;
+  }
+  int mid = (lo + hi) >> 1;
+  _mergeSortByKey(a, tmp, lo, mid, key);
+  _mergeSortByKey(a, tmp, mid, hi, key);
+  int i = lo;
+  int j = mid;
+  int k = lo;
+  while (i < mid && j < hi) {
+    if (key(a[j]) < key(a[i])) {
+      tmp[k++] = a[j++];
+    } else {
+      tmp[k++] = a[i++];
+    }
+  }
+  while (i < mid) {
+    tmp[k++] = a[i++];
+  }
+  while (j < hi) {
+    tmp[k++] = a[j++];
+  }
+  for (int n = lo; n < hi; n++) {
+    a[n] = tmp[n];
+  }
+}
+
+void _sortByKey<T>(T[] a, func(T)->int key) {
+  T[] tmp = a.slice(0);
+  _mergeSortByKey(a, tmp, 0, a.length, key);
+}
+
+int _identity(int v) {
+  return v;
+}
+
+// A generic list that is maintained in sorted order and allows values with duplicate keys.
+// Deferred batch insertion and deletion reduce the cost of many successive inserts/deletes.
+export class SortedList<T> {
+  T[] _array = [];
+  func(T)->int _getKey;
+
+  T[] _insertedValues = [];
+  TaskQueue _flushInsertedTask;
+  bool _isFlushingInserted = false;
+
+  int[] _deletedIndices = [];
+  TaskQueue _flushDeletedTask;
+  bool _isFlushingDeleted = false;
+
+  init(func(T)->int getKey) {
+    this._getKey = getKey;
+    this._flushInsertedTask = newIdleTaskQueue();
+    this._flushDeletedTask = newIdleTaskQueue();
+  }
+
+  void clear() {
+    this._array.length = 0;
+    this._insertedValues.length = 0;
+    this._flushInsertedTask.clear();
+    this._isFlushingInserted = false;
+    this._deletedIndices.length = 0;
+    this._flushDeletedTask.clear();
+    this._isFlushingDeleted = false;
+  }
+
+  void insert(T value) {
+    this._flushCleanupDeleted();
+    if (this._insertedValues.length == 0) {
+      this._flushInsertedTask.enqueue(() => {
+        this._flushInserted();
+        return false;
+      });
+    }
+    this._insertedValues.push(value);
+  }
+
+  void _flushInserted() {
+    T[] sortedAddedValues = this._insertedValues;
+    _sortByKey(sortedAddedValues, this._getKey);
+    int sortedAddedValuesIndex = 0;
+    int arrayIndex = 0;
+    int total = this._array.length + sortedAddedValues.length;
+    T[] newArray = [];
+    for (int newArrayIndex = 0; newArrayIndex < total; newArrayIndex++) {
+      // Once the inserted values run out, take from the array (upstream compares against
+      // `getKey(undefined)`, which is never <= a key).
+      bool takeAdded = sortedAddedValuesIndex < sortedAddedValues.length
+        && (arrayIndex >= this._array.length
+          || this._getKey(sortedAddedValues[sortedAddedValuesIndex]) <= this._getKey(this._array[arrayIndex]));
+      if (takeAdded) {
+        newArray.push(sortedAddedValues[sortedAddedValuesIndex]);
+        sortedAddedValuesIndex++;
+      } else {
+        newArray.push(this._array[arrayIndex++]);
+      }
+    }
+    this._array = newArray;
+    this._insertedValues.length = 0;
+  }
+
+  void _flushCleanupInserted() {
+    if (!this._isFlushingInserted && this._insertedValues.length > 0) {
+      this._flushInsertedTask.flush();
+    }
+  }
+
+  bool delete(T value) {
+    this._flushCleanupInserted();
+    if (this._array.length == 0) {
+      return false;
+    }
+    int key = this._getKey(value);
+    int i = this._search(key);
+    if (i == -1 || i >= this._array.length) {
+      return false;
+    }
+    if (this._getKey(this._array[i]) != key) {
+      return false;
+    }
+    while (true) {
+      if (this._array[i] == value) {
+        if (this._deletedIndices.length == 0) {
+          this._flushDeletedTask.enqueue(() => {
+            this._flushDeleted();
+            return false;
+          });
+        }
+        this._deletedIndices.push(i);
+        return true;
+      }
+      if (!(++i < this._array.length && this._getKey(this._array[i]) == key)) {
+        break;
+      }
+    }
+    return false;
+  }
+
+  void _flushDeleted() {
+    this._isFlushingDeleted = true;
+    int[] sortedDeletedIndices = this._deletedIndices;
+    _sortByKey(sortedDeletedIndices, _identity);
+    int sortedDeletedIndicesIndex = 0;
+    T[] newArray = [];
+    for (int i = 0; i < this._array.length; i++) {
+      if (sortedDeletedIndicesIndex < sortedDeletedIndices.length && sortedDeletedIndices[sortedDeletedIndicesIndex] == i) {
+        sortedDeletedIndicesIndex++;
+      } else {
+        newArray.push(this._array[i]);
+      }
+    }
+    this._array = newArray;
+    this._deletedIndices.length = 0;
+    this._isFlushingDeleted = false;
+  }
+
+  void _flushCleanupDeleted() {
+    if (!this._isFlushingDeleted && this._deletedIndices.length > 0) {
+      this._flushDeletedTask.flush();
+    }
+  }
+
+  generator T getKeyIterator(int key) {
+    this._flushCleanupInserted();
+    this._flushCleanupDeleted();
+    if (this._array.length == 0) {
+      return;
+    }
+    int i = this._search(key);
+    if (i < 0 || i >= this._array.length) {
+      return;
+    }
+    if (this._getKey(this._array[i]) != key) {
+      return;
+    }
+    while (true) {
+      yield this._array[i];
+      if (!(++i < this._array.length && this._getKey(this._array[i]) == key)) {
+        break;
+      }
+    }
+  }
+
+  void forEachByKey(int key, func(T)->void callback) {
+    this._flushCleanupInserted();
+    this._flushCleanupDeleted();
+    if (this._array.length == 0) {
+      return;
+    }
+    int i = this._search(key);
+    if (i < 0 || i >= this._array.length) {
+      return;
+    }
+    if (this._getKey(this._array[i]) != key) {
+      return;
+    }
+    while (true) {
+      callback(this._array[i]);
+      if (!(++i < this._array.length && this._getKey(this._array[i]) == key)) {
+        break;
+      }
+    }
+  }
+
+  // Copy of the values, so changes to the list while iterating are safe.
+  T[] values() {
+    this._flushCleanupInserted();
+    this._flushCleanupDeleted();
+    return this._array.slice(0);
+  }
+
+  int _search(int key) {
+    int min = 0;
+    int max = this._array.length - 1;
+    while (max >= min) {
+      int mid = (min + max) >> 1;
+      int midKey = this._getKey(this._array[mid]);
+      if (midKey > key) {
+        max = mid - 1;
+      } else if (midKey < key) {
+        min = mid + 1;
+      } else {
+        // key in list, walk to lowest duplicate
+        while (mid > 0 && this._getKey(this._array[mid - 1]) == key) {
+          mid--;
+        }
+        return mid;
+      }
+    }
+    // key not in list; still return closest min (also used as insert position)
+    return min;
+  }
+}

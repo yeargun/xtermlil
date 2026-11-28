@@ -1,0 +1,68 @@
+// Port of src/common/StringBuilder.ts. The `length`/`limit` getters are methods `length()`/`limit()`.
+
+/**
+ * Accumulates string data from multiple chunks without O(n²) string concatenation.
+ */
+export class StringBuilder {
+  string[] _chunks = [];
+  int _length = 0;
+  init() { }
+
+  int length() {
+    return this._length;
+  }
+
+  void reset() {
+    this._chunks.splice(0, this._chunks.length);
+    this._length = 0;
+  }
+
+  void append(string chunk) {
+    this._chunks.push(chunk);
+    this._length += chunk.length;
+  }
+
+  string toString() {
+    return this._chunks.join("");
+  }
+}
+
+/**
+ * String builder that rejects payloads larger than a fixed limit.
+ */
+export class LimitedStringBuilder {
+  StringBuilder _builder = new StringBuilder();
+  int _limit;
+
+  init(int _limit) {
+    this._limit = _limit;
+  }
+
+  int length() {
+    return this._builder.length();
+  }
+
+  int limit() {
+    return this._limit;
+  }
+
+  void reset() {
+    this._builder.reset();
+  }
+
+  /**
+   * @returns true if the limit was exceeded (buffer is cleared in that case)
+   */
+  bool append(string chunk) {
+    this._builder.append(chunk);
+    if (this._builder.length() > this._limit) {
+      this._builder.reset();
+      return true;
+    }
+    return false;
+  }
+
+  string toString() {
+    return this._builder.toString();
+  }
+}

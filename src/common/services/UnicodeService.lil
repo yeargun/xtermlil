@@ -1,0 +1,153 @@
+// Port of src/common/services/UnicodeService.ts.
+// IUnicodeVersionProvider is a sealed base class (upstream: interface) with virtual methods;
+// `version` is a method here (upstream: readonly field). JsUnicodeVersionProvider wraps a
+// provider object registered from JavaScript (addons).
+// Getters/setters as methods: versions(), activeVersion(), setActiveVersion(v).
+// Statics as module functions: UnicodeService_extractShouldJoin/extractWidth/extractCharKind/
+// createPropertyValue.
+import { Emitter } from "../Event";
+import { IDisposable } from "../Lifecycle";
+import { newError } from "../Host";
+
+export sealed class IUnicodeVersionProvider {
+  virtual string version() { return ""; }
+  virtual int wcwidth(int ucs) { return 1; }
+  virtual int charProperties(int codepoint, int preceding) { return 0; }
+}
+
+// A provider object from JavaScript: { version: string, wcwidth(ucs), charProperties(cp, preceding) }.
+export class JsUnicodeVersionProvider extends IUnicodeVersionProvider {
+  JsValue provider;
+  init(JsValue provider) {
+    super();
+    this.provider = provider;
+  }
+  override string version() {
+    return this.provider.version as string;
+  }
+  override int wcwidth(int ucs) {
+    return (this.provider.wcwidth(ucs) as int) | 0;
+  }
+  override int charProperties(int codepoint, int preceding) {
+    return (this.provider.charProperties(codepoint, preceding) as int) | 0;
+  }
+}
+
+export bool UnicodeService_extractShouldJoin(int value) {
+  return (value & 1) != 0;
+}
+
+export int UnicodeService_extractWidth(int value) {
+  return (value >> 1) & 0x3;
+}
+
+export int UnicodeService_extractCharKind(int value) {
+  return value >> 3;
+}
+
+export int UnicodeService_createPropertyValue(int state, int width, bool shouldJoin = false) {
+  return ((state & 0xffffff) << 3) | ((width & 3) << 1) | (if (shouldJoin) { 1 } else { 0 });
+}
+
+export class UnicodeService extends IDisposable {
+  // Insertion order kept in _versions (Object.keys order of upstream's map; registering an
+  // existing version replaces the provider and keeps its place).
+  Map<string, IUnicodeVersionProvider> _providers = new Map();
+  string[] _versions = [];
+  string _active = "";
+  IUnicodeVersionProvider? _activeProvider = null;
+
+  Emitter<string> _onChange;
+  func(func(string)->void)->IDisposable onChange;
+
+  init() {
+    super();
+    this._onChange = new Emitter();
+    this.onChange = this._onChange.event;
+  }
+
+  override void dispose() {
+    this._onChange.dispose();
+  }
+
+  string[] versions() {
+    return this._versions.slice(0);
+  }
+
+  string activeVersion() {
+    return this._active;
+  }
+
+  void setActiveVersion(string version) {
+    IUnicodeVersionProvider? p = this._providers.get(version);
+    if (p == null) {
+      throw newError("unknown Unicode version \"" + version + "\"");
+    }
+    this._active = version;
+    this._activeProvider = p;
+    this._onChange.fire(version);
+  }
+
+  void register(IUnicodeVersionProvider provider) {
+    string v = provider.version();
+    if (!this._providers.has(v)) {
+      this._versions.push(v);
+    }
+    this._providers.set(v, provider);
+    if (this._active == "") {
+      this.setActiveVersion(v);
+    }
+  }
+
+  // Unicode version dependent interface.
+  int wcwidth(int num) {
+    IUnicodeVersionProvider? p = this._activeProvider;
+    if (p == null) {
+      throw newError("no Unicode version registered");
+    }
+    return p.wcwidth(num);
+  }
+
+  int getStringCellWidth(string s) {
+    int result = 0;
+    int precedingInfo = 0;
+    int length = s.length;
+    int i = 0;
+    while (i < length) {
+      int code = s.charCodeAt(i) | 0;
+      // surrogate pair first
+      if (0xD800 <= code && code <= 0xDBFF) {
+        i++;
+        if (i >= length) {
+          // lonely high surrogate at the end: UCS-2 behavior
+          return result + this.wcwidth(code);
+        }
+        int second = s.charCodeAt(i) | 0;
+        // convert surrogate pair to high codepoint only for valid second part (UTF-16)
+        // otherwise treat them independently (UCS-2 behavior)
+        if (0xDC00 <= second && second <= 0xDFFF) {
+          code = (code - 0xD800) * 0x400 + second - 0xDC00 + 0x10000;
+        } else {
+          result += this.wcwidth(second);
+        }
+      }
+      int currentInfo = this.charProperties(code, precedingInfo);
+      int chWidth = UnicodeService_extractWidth(currentInfo);
+      if (UnicodeService_extractShouldJoin(currentInfo)) {
+        chWidth -= UnicodeService_extractWidth(precedingInfo);
+      }
+      result += chWidth;
+      precedingInfo = currentInfo;
+      i++;
+    }
+    return result;
+  }
+
+  int charProperties(int codepoint, int preceding) {
+    IUnicodeVersionProvider? p = this._activeProvider;
+    if (p == null) {
+      throw newError("no Unicode version registered");
+    }
+    return p.charProperties(codepoint, preceding);
+  }
+}

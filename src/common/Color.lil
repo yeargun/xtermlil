@@ -1,0 +1,332 @@
+// Port of src/common/Color.ts.
+//
+// Upstream namespaces are module functions with the namespace as prefix: `channels.toCss` is
+// `channels_toCss`, `color.blend` is `color_blend`, `css.toColor` is `css_toColor`, `rgb.*` is
+// `rgb_*`, `rgba.*` is `rgba_*`.
+// IColor (upstream interface in common/Types.ts) is the class below. `rgba` is the 32-bit
+// 0xRRGGBBAA value as an int bit pattern (upstream keeps it unsigned via `>>> 0`; colors with red
+// >= 0x80 read negative here: use masks/shifts, or `rgba.toUnsignedString(16)` / `>>> 0` through
+// a float when the unsigned number is needed).
+// IColorRGB is `int[]` ([r, g, b]), as in buffer/AttributeData.lil.
+// Upstream's module-level scratch variables ($r, $g, $b, $a) are locals here.
+import { newError } from "./Host";
+
+extern float parseInt(string s, int radix);
+extern float parseFloat(string s);
+extern class MathObject {
+  float pow(float x, float y);
+}
+extern MathObject Math;
+extern JsValue document;
+
+export class IColor {
+  string css;
+  int rgba; // 32-bit int with rgba in each byte
+  init(string css, int rgba) {
+    this.css = css;
+    this.rgba = rgba;
+  }
+}
+
+export IColor NULL_COLOR = new IColor("#00000000", 0);
+
+// ---- channels: the source type is individual color channels as numbers.
+
+export string channels_toCss(int r, int g, int b, int? a = null) {
+  if (a != null) {
+    return "#" + toPaddedHex(r) + toPaddedHex(g) + toPaddedHex(b) + toPaddedHex(a);
+  }
+  return "#" + toPaddedHex(r) + toPaddedHex(g) + toPaddedHex(b);
+}
+
+export int channels_toRgba(int r, int g, int b, int a = 0xFF) {
+  return r << 24 | g << 16 | b << 8 | a;
+}
+
+export IColor channels_toColor(int r, int g, int b, int? a = null) {
+  return new IColor(channels_toCss(r, g, b, a), channels_toRgba(r, g, b, a ?? 0xFF));
+}
+
+// ---- color: the source type is IColor.
+
+export IColor color_blend(IColor bg, IColor fg) {
+  float alpha = fg.rgba & 0xFF;
+  float a = alpha / 255;
+  if (a == 1) {
+    return new IColor(fg.css, fg.rgba);
+  }
+  int fgR = (fg.rgba >> 24) & 0xFF;
+  int fgG = (fg.rgba >> 16) & 0xFF;
+  int fgB = (fg.rgba >> 8) & 0xFF;
+  int bgR = (bg.rgba >> 24) & 0xFF;
+  int bgG = (bg.rgba >> 16) & 0xFF;
+  int bgB = (bg.rgba >> 8) & 0xFF;
+  int r = bgR + ((fgR - bgR) * a).round().toInt();
+  int g = bgG + ((fgG - bgG) * a).round().toInt();
+  int b = bgB + ((fgB - bgB) * a).round().toInt();
+  string css = channels_toCss(r, g, b);
+  int rgba = channels_toRgba(r, g, b);
+  return new IColor(css, rgba);
+}
+
+export bool color_isOpaque(IColor color) {
+  return (color.rgba & 0xFF) == 0xFF;
+}
+
+export IColor? color_ensureContrastRatio(IColor bg, IColor fg, float ratio) {
+  int? result = rgba_ensureContrastRatio(bg.rgba, fg.rgba, ratio);
+  if (result == null || result == 0) {
+    return null;
+  }
+  return channels_toColor(
+    (result >> 24 & 0xFF),
+    (result >> 16 & 0xFF),
+    (result >> 8 & 0xFF)
+  );
+}
+
+export IColor color_opaque(IColor color) {
+  int rgbaColor = color.rgba | 0xFF;
+  int[] ch = rgba_toChannels(rgbaColor);
+  return new IColor(channels_toCss(ch[0], ch[1], ch[2]), rgbaColor);
+}
+
+export IColor color_opacity(IColor color, float opacity) {
+  int a = (opacity * 0xFF).round().toInt();
+  int[] ch = rgba_toChannels(color.rgba);
+  return new IColor(channels_toCss(ch[0], ch[1], ch[2], a), channels_toRgba(ch[0], ch[1], ch[2], a));
+}
+
+export IColor color_multiplyOpacity(IColor color, float factor) {
+  int a = color.rgba & 0xFF;
+  return color_opacity(color, (a * factor) / 0xFF);
+}
+
+export int[] color_toColorRGB(IColor color) {
+  return [(color.rgba >> 24) & 0xFF, (color.rgba >> 16) & 0xFF, (color.rgba >> 8) & 0xFF];
+}
+
+// ---- css: the source type is a css string ('#rgb', '#rgba', '#rrggbb', '#rrggbbaa', ...).
+
+JsValue? _ctx = null;
+JsValue? _litmusColor = null;
+
+void _initCanvas() {
+  try {
+    JsValue canvas = document.createElement("canvas");
+    canvas.width = 1;
+    canvas.height = 1;
+    JsValue ctx = canvas.getContext("2d", object { willReadFrequently: true });
+    if (ctx.truthy()) {
+      _ctx = ctx;
+      ctx.globalCompositeOperation = "copy";
+      _litmusColor = ctx.createLinearGradient(0, 0, 1, 1);
+    }
+  } catch {
+  }
+}
+_initCanvas();
+
+int _hex(string s) {
+  return parseInt(s, 16).toInt();
+}
+
+// Converts a css string to an IColor, this should handle all valid CSS color strings and will
+// throw if it's invalid. The ideal format to use is `#rrggbb[aa]` as it's the fastest to parse.
+// Only `#rgb[a]`, `#rrggbb[aa]`, `rgb()` and `rgba()` formats are supported when run in Node.
+export IColor css_toColor(string css) {
+  if (new Regex("#[\\da-f]{3,8}", "i").test(css)) {
+    int len = css.length;
+    if (len == 4) {
+      // #rgb
+      int r = _hex(css.slice(1, 2).repeat(2));
+      int g = _hex(css.slice(2, 3).repeat(2));
+      int b = _hex(css.slice(3, 4).repeat(2));
+      return channels_toColor(r, g, b);
+    } else if (len == 5) {
+      // #rgba
+      int r = _hex(css.slice(1, 2).repeat(2));
+      int g = _hex(css.slice(2, 3).repeat(2));
+      int b = _hex(css.slice(3, 4).repeat(2));
+      int a = _hex(css.slice(4, 5).repeat(2));
+      return channels_toColor(r, g, b, a);
+    } else if (len == 7) {
+      // #rrggbb
+      return new IColor(css, _hex(css.slice(1)) << 8 | 0xFF);
+    } else if (len == 9) {
+      // #rrggbbaa
+      return new IColor(css, _hex(css.slice(1)));
+    }
+  }
+
+  JsValue rgbaMatch = (css as JsValue).match(new Regex("rgba?\\(\\s*(\\d{1,3})\\s*,\\s*(\\d{1,3})\\s*,\\s*(\\d{1,3})\\s*(,\\s*(0|1|\\d?\\.(\\d+))\\s*)?\\)", ""));
+  if (rgbaMatch.truthy()) {
+    int r = parseInt(rgbaMatch[1] as string, 10).toInt();
+    int g = parseInt(rgbaMatch[2] as string, 10).toInt();
+    int b = parseInt(rgbaMatch[3] as string, 10).toInt();
+    float af = if (rgbaMatch[5] == undefined) { 1.0 } else { parseFloat(rgbaMatch[5] as string) };
+    int a = (af * 0xFF).round().toInt();
+    return channels_toColor(r, g, b, a);
+  }
+
+  if (css == "transparent") {
+    return new IColor("transparent", 0x00000000);
+  }
+
+  JsValue? ctxOpt = _ctx;
+  JsValue? litmus = _litmusColor;
+  if (ctxOpt == null || litmus == null) {
+    throw newError("css.toColor: Unsupported css format");
+  }
+  JsValue ctx = ctxOpt;
+
+  ctx.fillStyle = litmus;
+  ctx.fillStyle = css;
+  if (typeof ctx.fillStyle != "string") {
+    throw newError("css.toColor: Unsupported css format");
+  }
+
+  ctx.fillRect(0, 0, 1, 1);
+  JsValue data = ctx.getImageData(0, 0, 1, 1).data;
+  int r = data[0] as int;
+  int g = data[1] as int;
+  int b = data[2] as int;
+  int a = data[3] as int;
+
+  if (a != 0xFF) {
+    throw newError("css.toColor: Unsupported css format");
+  }
+
+  return new IColor(css, channels_toRgba(r, g, b, a));
+}
+
+// ---- rgb: the source type is a number 0xrrggbb.
+
+// Gets the relative luminance of an RGB color (WCAG 2.0 relative luminance).
+export float rgb_relativeLuminance(int rgb) {
+  return rgb_relativeLuminance2(
+    (rgb >> 16) & 0xFF,
+    (rgb >> 8) & 0xFF,
+    (rgb) & 0xFF);
+}
+
+float _channelLuminance(float s) {
+  return if (s <= 0.03928) { s / 12.92 } else { Math.pow((s + 0.055) / 1.055, 2.4) };
+}
+
+// Gets the relative luminance of the channels r, g, b (0x00 to 0xFF).
+export float rgb_relativeLuminance2(int r, int g, int b) {
+  float rf = r;
+  float gf = g;
+  float bf = b;
+  float rs = rf / 255;
+  float gs = gf / 255;
+  float bs = bf / 255;
+  float rr = _channelLuminance(rs);
+  float rg = _channelLuminance(gs);
+  float rb = _channelLuminance(bs);
+  return rr * 0.2126 + rg * 0.7152 + rb * 0.0722;
+}
+
+// ---- rgba: the source type is a number 0xrrggbbaa.
+
+export int rgba_blend(int bg, int fg) {
+  float alpha = fg & 0xFF;
+  float a = alpha / 0xFF;
+  if (a == 1) {
+    return fg;
+  }
+  int fgR = (fg >> 24) & 0xFF;
+  int fgG = (fg >> 16) & 0xFF;
+  int fgB = (fg >> 8) & 0xFF;
+  int bgR = (bg >> 24) & 0xFF;
+  int bgG = (bg >> 16) & 0xFF;
+  int bgB = (bg >> 8) & 0xFF;
+  int r = bgR + ((fgR - bgR) * a).round().toInt();
+  int g = bgG + ((fgG - bgG) * a).round().toInt();
+  int b = bgB + ((fgB - bgB) * a).round().toInt();
+  return channels_toRgba(r, g, b);
+}
+
+// Given a foreground color and a background color, either increase or reduce the luminance of the
+// foreground color until the specified contrast ratio is met. If pure white or black is hit
+// without the contrast ratio being met, go the other direction using the background color as the
+// foreground color and take either the first or second result depending on which has the higher
+// contrast ratio. Absent is returned if the contrast ratio is already met.
+export int? rgba_ensureContrastRatio(int bgRgba, int fgRgba, float ratio) {
+  float bgL = rgb_relativeLuminance(bgRgba >> 8);
+  float fgL = rgb_relativeLuminance(fgRgba >> 8);
+  float cr = contrastRatio(bgL, fgL);
+  if (cr < ratio) {
+    if (fgL < bgL) {
+      int resultA = rgba_reduceLuminance(bgRgba, fgRgba, ratio);
+      float resultARatio = contrastRatio(bgL, rgb_relativeLuminance(resultA >> 8));
+      if (resultARatio < ratio) {
+        int resultB = rgba_increaseLuminance(bgRgba, fgRgba, ratio);
+        float resultBRatio = contrastRatio(bgL, rgb_relativeLuminance(resultB >> 8));
+        return if (resultARatio > resultBRatio) { resultA } else { resultB };
+      }
+      return resultA;
+    }
+    int resultA = rgba_increaseLuminance(bgRgba, fgRgba, ratio);
+    float resultARatio = contrastRatio(bgL, rgb_relativeLuminance(resultA >> 8));
+    if (resultARatio < ratio) {
+      int resultB = rgba_reduceLuminance(bgRgba, fgRgba, ratio);
+      float resultBRatio = contrastRatio(bgL, rgb_relativeLuminance(resultB >> 8));
+      return if (resultARatio > resultBRatio) { resultA } else { resultB };
+    }
+    return resultA;
+  }
+  return null;
+}
+
+export int rgba_reduceLuminance(int bgRgba, int fgRgba, float ratio) {
+  int bgR = (bgRgba >> 24) & 0xFF;
+  int bgG = (bgRgba >> 16) & 0xFF;
+  int bgB = (bgRgba >> 8) & 0xFF;
+  int fgR = (fgRgba >> 24) & 0xFF;
+  int fgG = (fgRgba >> 16) & 0xFF;
+  int fgB = (fgRgba >> 8) & 0xFF;
+  float cr = contrastRatio(rgb_relativeLuminance2(fgR, fgG, fgB), rgb_relativeLuminance2(bgR, bgG, bgB));
+  while (cr < ratio && (fgR > 0 || fgG > 0 || fgB > 0)) {
+    fgR -= (fgR * 0.1).ceil().max(0.0).toInt();
+    fgG -= (fgG * 0.1).ceil().max(0.0).toInt();
+    fgB -= (fgB * 0.1).ceil().max(0.0).toInt();
+    cr = contrastRatio(rgb_relativeLuminance2(fgR, fgG, fgB), rgb_relativeLuminance2(bgR, bgG, bgB));
+  }
+  return fgR << 24 | fgG << 16 | fgB << 8 | 0xFF;
+}
+
+export int rgba_increaseLuminance(int bgRgba, int fgRgba, float ratio) {
+  int bgR = (bgRgba >> 24) & 0xFF;
+  int bgG = (bgRgba >> 16) & 0xFF;
+  int bgB = (bgRgba >> 8) & 0xFF;
+  int fgR = (fgRgba >> 24) & 0xFF;
+  int fgG = (fgRgba >> 16) & 0xFF;
+  int fgB = (fgRgba >> 8) & 0xFF;
+  float cr = contrastRatio(rgb_relativeLuminance2(fgR, fgG, fgB), rgb_relativeLuminance2(bgR, bgG, bgB));
+  while (cr < ratio && (fgR < 0xFF || fgG < 0xFF || fgB < 0xFF)) {
+    fgR = (fgR + ((255 - fgR) * 0.1).ceil()).min(255.0).toInt();
+    fgG = (fgG + ((255 - fgG) * 0.1).ceil()).min(255.0).toInt();
+    fgB = (fgB + ((255 - fgB) * 0.1).ceil()).min(255.0).toInt();
+    cr = contrastRatio(rgb_relativeLuminance2(fgR, fgG, fgB), rgb_relativeLuminance2(bgR, bgG, bgB));
+  }
+  return fgR << 24 | fgG << 16 | fgB << 8 | 0xFF;
+}
+
+export int[] rgba_toChannels(int value) {
+  return [(value >> 24) & 0xFF, (value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF];
+}
+
+export string toPaddedHex(int c) {
+  string s = c.toString(16);
+  return if (s.length < 2) { "0" + s } else { s };
+}
+
+// Gets the contrast ratio between two relative luminance values (WCAG 2.0 contrast ratio).
+export float contrastRatio(float l1, float l2) {
+  if (l1 < l2) {
+    return (l2 + 0.05) / (l1 + 0.05);
+  }
+  return (l1 + 0.05) / (l2 + 0.05);
+}

@@ -1,0 +1,157 @@
+// Port of the parts of src/common/parser/Types.ts the parser needs.
+//
+// There are no type aliases, so handler types are spelled out where used:
+//   CsiHandlerType            func(Params)->bool|Task<bool>
+//   CsiFallbackHandlerType    func(int, Params)->void
+//   EscHandlerType            func()->bool|Task<bool>
+//   EscFallbackHandlerType    func(int)->void
+//   ExecuteHandlerType        func()->bool          (upstream's optional `ident` argument is never used)
+//   ExecuteFallbackHandlerType func(int)->void
+//   PrintHandlerType          func(Uint32Array, int, int)->void
+//   OscFallbackHandlerType    func(int, string, string|bool|null)->void   (action "START" | "PUT" | "END")
+//   ApcFallbackHandlerType    func(int, string, string|bool|null)->void   (action "START" | "PUT" | "END")
+//   DcsFallbackHandlerType    func(int, string, Params|string|bool|null)->void (action "HOOK" | "PUT" | "UNHOOK")
+//   error handler             func(IParsingState)->IParsingState
+// `boolean | Promise<boolean>` is `bool|Task<bool>`: test `r is bool` (a Task has no runtime guard;
+// `!(r is bool)` narrows to Task<bool>). JS callbacks crossing the public API convert their result with
+// `handlerResultFromJs`.
+// IDcsHandler / IOscHandler / IApcHandler are sealed classes with virtual methods; IFunctionIdentifier,
+// IParsingState are classes. IParserStackState / ISubParserStackState live in the parsers.
+import { Params } from "./Params";
+
+extern JsValue Promise;
+
+/**
+ * Interface to denote a specific ESC, CSI or DCS handler slot.
+ * The values are used to create an integer representation during handler
+ * registration before passed to the subparsers as `ident`.
+ */
+export class IFunctionIdentifier {
+  string? prefix;
+  string? intermediates;
+  string final;
+  init(string final, string? prefix = null, string? intermediates = null) {
+    this.final = final;
+    this.prefix = prefix;
+    this.intermediates = intermediates;
+  }
+}
+
+/** Reads a host `{ prefix?, intermediates?, final }` object (public API). */
+export IFunctionIdentifier IFunctionIdentifier_fromJs(JsValue id) {
+  string? prefix = null;
+  string? intermediates = null;
+  JsValue p = id.prefix;
+  if (typeof p == "string") {
+    prefix = p as string;
+  }
+  JsValue m = id.intermediates;
+  if (typeof m == "string") {
+    intermediates = m as string;
+  }
+  JsValue f = id.final;
+  string final = "";
+  if (typeof f == "string") {
+    final = f as string;
+  }
+  return new IFunctionIdentifier(final, prefix, intermediates);
+}
+
+/**
+ * Converts what a host (JS) handler returned into the parser's handler result, with upstream's
+ * meaning: `true` stops bubbling, a Promise pauses parsing, anything else continues with the next handler.
+ */
+export bool|Task<bool> handlerResultFromJs(JsValue r) {
+  if (typeof r == "boolean") {
+    return r as bool;
+  }
+  if (r instanceof Promise) {
+    return r as Task<bool>;
+  }
+  return false;
+}
+
+/**
+ * Internal state of EscapeSequenceParser.
+ * Used as argument of the error handler to allow
+ * introspection at runtime on parse errors.
+ * Set `abort` to `true` to abort the current parsing.
+ */
+export class IParsingState {
+  // position in parse string
+  int position;
+  // actual character code
+  int code;
+  // current parser state
+  int currentState;
+  // collect buffer with intermediate characters
+  int collect;
+  // params buffer
+  Params params;
+  // should abort (default: false)
+  bool abort;
+  init(int position, int code, int currentState, int collect, Params params, bool abort) {
+    this.position = position;
+    this.code = code;
+    this.currentState = currentState;
+    this.collect = collect;
+    this.params = params;
+    this.abort = abort;
+  }
+}
+
+/**
+ * DCS handler.
+ */
+export sealed class IDcsHandler {
+  /**
+   * Called when a DCS command starts.
+   * Note: `params` is borrowed.
+   */
+  virtual void hook(Params params) { }
+  /** Incoming payload chunk. */
+  virtual void put(Uint32Array data, int start, int end) { }
+  /**
+   * End of DCS command. `success` indicates whether the
+   * command finished normally or got aborted.
+   */
+  virtual bool|Task<bool> unhook(bool success) {
+    return false;
+  }
+}
+
+/**
+ * OSC handler.
+ */
+export sealed class IOscHandler {
+  /** Announces start of this OSC command. */
+  virtual void start() { }
+  /** Incoming data chunk. Note: Data is borrowed. */
+  virtual void put(Uint32Array data, int start, int end) { }
+  /** End of OSC command. */
+  virtual bool|Task<bool> end(bool success) {
+    return false;
+  }
+}
+
+/**
+ * APC handler.
+ */
+export sealed class IApcHandler {
+  /** Announces start of this APC command. */
+  virtual void start() { }
+  /** Incoming data chunk. */
+  virtual void put(Uint32Array data, int start, int end) { }
+  /** End of APC command. */
+  virtual bool|Task<bool> end(bool success) {
+    return false;
+  }
+}
+
+/** Saved stack state of subparser (OSC, DCS and APC). */
+export class ISubParserStackState {
+  bool paused = false;
+  int loopPosition = 0;
+  bool fallThrough = false;
+  init() { }
+}
