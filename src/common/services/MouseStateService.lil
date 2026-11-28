@@ -206,6 +206,22 @@ func(ICoreMouseEvent)->string defaultEncoding(string name) {
   };
 }
 
+// Closed set of the built-in encodings, as an int tag behind the public string names.
+enum MouseEncodingKind { Default, Sgr, SgrPixels, Custom }
+
+MouseEncodingKind encodingKind(string name) {
+  if (name == "DEFAULT") {
+    return MouseEncodingKind.Default;
+  }
+  if (name == "SGR") {
+    return MouseEncodingKind.Sgr;
+  }
+  if (name == "SGR_PIXELS") {
+    return MouseEncodingKind.SgrPixels;
+  }
+  return MouseEncodingKind.Custom;
+}
+
 // Provides mouse tracking reports with different protocols and encodings.
 //  - protocols: NONE (default), X10, VT200, DRAG, ANY
 //  - encodings: DEFAULT, SGR, SGR_PIXELS
@@ -214,6 +230,10 @@ export class MouseStateService extends Disposable {
   Map<string, func(ICoreMouseEvent)->string> _encodings = new Map();
   string _activeProtocol = "";
   string _activeEncoding = "";
+  // The active protocol and encoder, resolved once when set (upstream looks them up per event).
+  ICoreMouseProtocol? _activeProtocolObj = null;
+  (func(ICoreMouseEvent)->string)? _activeEncodingFn = null;
+  MouseEncodingKind _encodingKind = MouseEncodingKind.Default;
   (func(JsValue)->bool)? _customWheelEventHandler = null;
 
   Emitter<int> _onProtocolChange;
@@ -238,10 +258,16 @@ export class MouseStateService extends Disposable {
 
   void addProtocol(string name, ICoreMouseProtocol protocol) {
     this._protocols.set(name, protocol);
+    if (name == this._activeProtocol) {
+      this._activeProtocolObj = protocol;
+    }
   }
 
   void addEncoding(string name, func(ICoreMouseEvent)->string encoding) {
     this._encodings.set(name, encoding);
+    if (name == this._activeEncoding) {
+      this._activeEncodingFn = encoding;
+    }
   }
 
   string activeProtocol() {
@@ -258,6 +284,7 @@ export class MouseStateService extends Disposable {
       throw newError("unknown protocol \"" + name + "\"");
     }
     this._activeProtocol = name;
+    this._activeProtocolObj = p;
     this._onProtocolChange.fire(p.events);
   }
 
@@ -266,10 +293,13 @@ export class MouseStateService extends Disposable {
   }
 
   void setActiveEncoding(string name) {
-    if (!this._encodings.has(name)) {
+    (func(ICoreMouseEvent)->string)? enc = this._encodings.get(name);
+    if (enc == null) {
       throw newError("unknown encoding \"" + name + "\"");
     }
     this._activeEncoding = name;
+    this._activeEncodingFn = enc;
+    this._encodingKind = encodingKind(name);
   }
 
   void reset() {
@@ -294,7 +324,7 @@ export class MouseStateService extends Disposable {
   }
 
   string encodeMouseEvent(ICoreMouseEvent e) {
-    (func(ICoreMouseEvent)->string)? enc = this._encodings.get(this._activeEncoding);
+    (func(ICoreMouseEvent)->string)? enc = this._activeEncodingFn;
     if (enc == null) {
       throw newError("unknown encoding \"" + this._activeEncoding + "\"");
     }
@@ -302,15 +332,15 @@ export class MouseStateService extends Disposable {
   }
 
   bool isDefaultEncoding() {
-    return this._activeEncoding == "DEFAULT";
+    return this._encodingKind == MouseEncodingKind.Default;
   }
 
   bool isPixelEncoding() {
-    return this._activeEncoding == "SGR_PIXELS";
+    return this._encodingKind == MouseEncodingKind.SgrPixels;
   }
 
   ICoreMouseProtocol _protocol() {
-    ICoreMouseProtocol? p = this._protocols.get(this._activeProtocol);
+    ICoreMouseProtocol? p = this._activeProtocolObj;
     if (p == null) {
       throw newError("unknown protocol \"" + this._activeProtocol + "\"");
     }

@@ -1,0 +1,55 @@
+// The public IBufferLine. Upstream hands out the internal BufferLine itself; here it is a published
+// wrapper class (`isWrapped`, `length` getters; `getCell`, `translateToString`), since BufferLine's
+// fields and methods are internal LilScript. A fresh view per getLine call (upstream: same object).
+import { BufferLine } from "../buffer/BufferLine";
+import { CellData } from "../buffer/CellData";
+import { defineGetter } from "../Host";
+
+export class BufferLineApiView {
+  BufferLine _line;
+  init(BufferLine line) {
+    this._line = line;
+  }
+
+  // getCell(x, cell?): IBufferCell | undefined
+  JsValue getCell(int x, JsValue cell) {
+    if (x < 0 || x >= this._line.length) {
+      return JS.undefined();
+    }
+    if (cell != null && cell != undefined) {
+      CellData c = JS.assume(cell);
+      this._line.loadCell(x, c);
+      return cell;
+    }
+    return this._line.loadCell(x, new CellData()) as JsValue;
+  }
+
+  // translateToString(trimRight?, startColumn?, endColumn?)
+  string translateToString(JsValue trimRight, JsValue startColumn, JsValue endColumn) {
+    bool trim = trimRight.truthy();
+    int start = 0;
+    if (startColumn != undefined) {
+      start = (startColumn as float).toInt();
+    }
+    int? end = null;
+    if (endColumn != undefined) {
+      end = (endColumn as float).toInt();
+    }
+    return this._line.translateToString(trim, start, end);
+  }
+}
+export constructor BufferLineApiView;
+
+JsValue lineProto = JS.get(BufferLineApiView, "prototype");
+// Compiler workaround: CellData's own `export constructor` does not keep it a class when it reaches
+// JavaScript through `as JsValue` (it is emitted as a plain object literal without its methods);
+// reading its prototype here does.
+JsValue cellDataProto = JS.get(CellData, "prototype");
+defineGetter(lineProto, "isWrapped", JS.method0((JsValue self) => {
+  BufferLineApiView v = JS.assume(self);
+  return v._line.isWrapped as JsValue;
+}));
+defineGetter(lineProto, "length", JS.method0((JsValue self) => {
+  BufferLineApiView v = JS.assume(self);
+  return v._line.length as JsValue;
+}));

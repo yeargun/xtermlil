@@ -1,0 +1,253 @@
+// Browser host bindings for @itslil/xterm's browser renderer.
+// Uses `globalThis` (matching Platform.lil) to avoid duplicate `extern` conflicts with common/Color.lil.
+
+extern JsValue globalThis;
+
+export extern class DomStyle {
+  string cssText;
+  string width;
+  string height;
+  string left;
+  string top;
+  string right;
+  string bottom;
+  string position;
+  string display;
+  string backgroundColor;
+  string color;
+  string fontFamily;
+  string fontSize;
+  string lineHeight;
+  string transform;
+  string opacity;
+  string zIndex;
+  void setProperty(string name, string value);
+  string getPropertyValue(string name);
+}
+
+export extern class DomClassList {
+  void add(string token);
+  void remove(string token);
+  bool toggle(string token, bool force);
+  bool contains(string token);
+}
+
+export extern class DomRect {
+  float left;
+  float top;
+  float right;
+  float bottom;
+  float width;
+  float height;
+}
+
+export extern class DomEvent {
+  string type;
+  JsValue target;
+  bool defaultPrevented;
+  void preventDefault();
+  void stopPropagation();
+}
+
+export extern class DomKeyboardEvent extends DomEvent {
+  string key;
+  string code;
+  int keyCode;
+  bool shiftKey;
+  bool altKey;
+  bool ctrlKey;
+  bool metaKey;
+  bool repeat;
+  bool isComposing;
+}
+
+export extern class DomMouseEvent extends DomEvent {
+  float clientX;
+  float clientY;
+  int button;
+  int buttons;
+  int detail;
+  bool shiftKey;
+  bool altKey;
+  bool ctrlKey;
+  bool metaKey;
+}
+
+export extern class DomWheelEvent extends DomMouseEvent {
+  float deltaX;
+  float deltaY;
+  int deltaMode;
+}
+
+export extern class DomElement {
+  string className;
+  string textContent;
+  string innerHTML;
+  int tabIndex;
+  int clientWidth;
+  int clientHeight;
+  int offsetWidth;
+  int offsetHeight;
+  bool isConnected;
+  DomStyle style;
+  DomClassList classList;
+  DomElement? parentElement;
+  DomElement appendChild(DomElement child);
+  void remove();
+  void setAttribute(string name, string value);
+  void removeAttribute(string name);
+  void focus(JsValue options);
+  void blur();
+  DomRect getBoundingClientRect();
+  void addEventListener(string type, func(DomEvent)->void cb, bool capture = false);
+  void removeEventListener(string type, func(DomEvent)->void cb, bool capture = false);
+}
+
+export extern class DomTextArea extends DomElement {
+  string value;
+  void select();
+}
+
+export extern class DomCanvas extends DomElement {
+  int width;
+  int height;
+  JsValue getContext(string kind, JsValue opts);
+}
+
+export extern class DomTextMetrics {
+  float width;
+  JsValue fontBoundingBoxAscent;
+  JsValue fontBoundingBoxDescent;
+  JsValue actualBoundingBoxAscent;
+  JsValue actualBoundingBoxDescent;
+}
+
+export extern class DomCtx2D {
+  string fillStyle;
+  string strokeStyle;
+  string font;
+  string textBaseline;
+  string textAlign;
+  float globalAlpha;
+  float lineWidth;
+  void setTransform(float a, float b, float c, float d, float e, float f);
+  void save();
+  void restore();
+  void clearRect(float x, float y, float w, float h);
+  void fillRect(float x, float y, float w, float h);
+  void strokeRect(float x, float y, float w, float h);
+  void fillText(string text, float x, float y);
+  void beginPath();
+  void moveTo(float x, float y);
+  void lineTo(float x, float y);
+  void bezierCurveTo(float cp1x, float cp1y, float cp2x, float cp2y, float x, float y);
+  void stroke();
+  void setLineDash(JsValue segments);
+  void rect(float x, float y, float w, float h);
+  void clip();
+  DomTextMetrics measureText(string text);
+}
+
+export extern class DomDocument {
+  DomElement? activeElement;
+  DomElement createElement(string tag);
+  void addEventListener(string type, func(DomEvent)->void cb, bool capture = false);
+  void removeEventListener(string type, func(DomEvent)->void cb, bool capture = false);
+}
+
+export extern class DomWindow {
+  float devicePixelRatio;
+  JsValue getComputedStyle(DomElement el);
+  void addEventListener(string type, func(DomEvent)->void cb, bool capture = false);
+  void removeEventListener(string type, func(DomEvent)->void cb, bool capture = false);
+  int requestAnimationFrame(func(float)->void cb);
+  void cancelAnimationFrame(int handle);
+}
+
+export DomDocument? getDocument(JsValue documentOverride) {
+  if (documentOverride != null && documentOverride != undefined) {
+    return documentOverride as JsValue as DomDocument;
+  }
+  JsValue d = globalThis.document;
+  if (d != null && d != undefined) {
+    return d as JsValue as DomDocument;
+  }
+  return null;
+}
+
+export DomWindow? getWindow() {
+  JsValue w = globalThis.window;
+  if (w != null && w != undefined) {
+    return w as JsValue as DomWindow;
+  }
+  return null;
+}
+
+export float getDevicePixelRatio() {
+  DomWindow? w = getWindow();
+  if (w != null) {
+    float dpr = w.devicePixelRatio;
+    if (dpr > 0.0) {
+      return dpr;
+    }
+  }
+  return 1.0;
+}
+
+export int scheduleRaf(func(float)->void cb) {
+  DomWindow? w = getWindow();
+  if (w != null) {
+    return w.requestAnimationFrame(cb);
+  }
+  return 0;
+}
+
+export void cancelRaf(int id) {
+  if (id == 0) {
+    return;
+  }
+  DomWindow? w = getWindow();
+  if (w != null) {
+    w.cancelAnimationFrame(id);
+  }
+}
+
+export DomElement createEl(DomDocument doc, string tag, string cls) {
+  DomElement e = doc.createElement(tag);
+  if (cls.length > 0) {
+    e.className = cls;
+  }
+  return e;
+}
+
+export DomCanvas createCanvas(DomDocument doc, string cls) {
+  return createEl(doc, "canvas", cls) as JsValue as DomCanvas;
+}
+
+export DomTextArea createTextArea(DomDocument doc, string cls) {
+  return createEl(doc, "textarea", cls) as JsValue as DomTextArea;
+}
+
+export void writeClipboardText(string text) {
+  try {
+    JsValue nav = globalThis.navigator;
+    if (nav != null && nav != undefined && nav.clipboard != null && nav.clipboard != undefined) {
+      nav.clipboard.writeText(text);
+    }
+  } catch (JsValue e) {
+  }
+}
+
+export float parseCssPixels(string v) {
+  if (v.length == 0) {
+    return 0.0;
+  }
+  JsValue parsed = globalThis.parseFloat(v);
+  if (typeof parsed == "number") {
+    float f = parsed as float;
+    if (f == f) {
+      return f;
+    }
+  }
+  return 0.0;
+}

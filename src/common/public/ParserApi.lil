@@ -1,0 +1,47 @@
+// Port of src/common/public/ParserApi.ts: the public IParser (published class). Handlers registered
+// from JavaScript get `params.toArray()` and their results go through handlerResultFromJs; the
+// returned disposables are `{ dispose() }` objects.
+import { CoreTerminal } from "../CoreTerminal";
+import { IFunctionIdentifier_fromJs, handlerResultFromJs } from "../parser/Types";
+import { Params } from "../parser/Params";
+import { jsDisposable } from "./JsApi";
+
+export class ParserApi {
+  CoreTerminal _core;
+  init(CoreTerminal core) {
+    this._core = core;
+  }
+
+  JsValue registerCsiHandler(JsValue id, JsValue callback) {
+    return jsDisposable(this._core.registerCsiHandler(IFunctionIdentifier_fromJs(id), (Params params) => handlerResultFromJs(callback(params.toArray()))));
+  }
+  JsValue addCsiHandler(JsValue id, JsValue callback) {
+    return this.registerCsiHandler(id, callback);
+  }
+  JsValue registerDcsHandler(JsValue id, JsValue callback) {
+    return jsDisposable(this._core.registerDcsHandler(IFunctionIdentifier_fromJs(id), (string data, Params params) => handlerResultFromJs(callback(data, params.toArray()))));
+  }
+  JsValue addDcsHandler(JsValue id, JsValue callback) {
+    return this.registerDcsHandler(id, callback);
+  }
+  JsValue registerEscHandler(JsValue id, JsValue handler) {
+    return jsDisposable(this._core.registerEscHandler(IFunctionIdentifier_fromJs(id), () => handlerResultFromJs(handler())));
+  }
+  JsValue addEscHandler(JsValue id, JsValue handler) {
+    return this.registerEscHandler(id, handler);
+  }
+  JsValue registerOscHandler(int ident, JsValue callback) {
+    return jsDisposable(this._core.registerOscHandler(ident, (string data) => handlerResultFromJs(callback(data))));
+  }
+  JsValue addOscHandler(int ident, JsValue callback) {
+    return this.registerOscHandler(ident, callback);
+  }
+  JsValue registerApcHandler(JsValue id, JsValue callback) {
+    return jsDisposable(this._core.registerApcHandler(IFunctionIdentifier_fromJs(id), (string data) => handlerResultFromJs(callback(data))));
+  }
+}
+export constructor ParserApi;
+
+// Compiler workaround: a published class whose prototype is never read is emitted without its
+// methods when it reaches JavaScript through `as JsValue` (see BufferLineApiView).
+JsValue parserApiProto = JS.get(ParserApi, "prototype");

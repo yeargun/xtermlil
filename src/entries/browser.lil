@@ -1,0 +1,3 @@
+// Entry of the browser package (`@itslil/xterm`): exports `Terminal`.
+import { Terminal } from "../browser/public/Terminal";
+export constructor Terminal;

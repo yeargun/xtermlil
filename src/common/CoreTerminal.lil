@@ -1,0 +1,327 @@
+// Port of src/common/CoreTerminal.ts. DI removed: the services are constructed by hand in upstream's
+// order. Getters as methods: cols(), rows(), buffers(), options()/setOptions(o), onScroll().
+// `abstract class` -> sealed class: the methods the headless/browser Terminal overrides (input,
+// resize, reset) are virtual. Upstream's IScrollEvent is the class IScrollEvent (position only;
+// `source` is browser-only and never set here). resize takes ints: the public API verifies integers
+// before calling it, so upstream's isNaN guard has nothing to catch.
+import { Disposable, IDisposable, MutableDisposable, toDisposable } from "./Lifecycle";
+import { Emitter, VoidEmitter, forwardEvent, forwardVoidEvent } from "./Event";
+import { objectKeys } from "./Host";
+import { OptionsService } from "./services/OptionsService";
+import { LogService, LogLevelEnum } from "./services/LogService";
+import { BufferService, IBufferResizeEvent, MINIMUM_COLS, MINIMUM_ROWS } from "./services/BufferService";
+import { CoreService } from "./services/CoreService";
+import { MouseStateService } from "./services/MouseStateService";
+import { UnicodeService } from "./services/UnicodeService";
+import { CharsetService } from "./services/CharsetService";
+import { OscLinkService } from "./services/OscLinkService";
+import { UnicodeV6 } from "./input/UnicodeV6";
+import { WriteBuffer } from "./input/WriteBuffer";
+import { InputHandler } from "./InputHandler";
+import { BufferSet } from "./buffer/BufferSet";
+import { AttributeData } from "./buffer/AttributeData";
+import { IFunctionIdentifier } from "./parser/Types";
+import { Params } from "./parser/Params";
+import { updateWindowsModeWrappedState } from "./WindowsMode";
+
+// Only trigger this warning a single time per session
+bool hasWriteSyncWarnHappened = false;
+
+export class IScrollEvent {
+  int position;
+  init(int position) {
+    this.position = position;
+  }
+}
+
+// `{ start: number, end: number }` of onRender.
+export class IRenderEvent {
+  int start;
+  int end;
+  init(int start, int end) {
+    this.start = start;
+    this.end = end;
+  }
+}
+
+export sealed class CoreTerminal extends Disposable {
+  BufferService _bufferService;
+  LogService _logService;
+  CharsetService _charsetService;
+  OscLinkService _oscLinkService;
+
+  MouseStateService mouseStateService;
+  CoreService coreService;
+  UnicodeService unicodeService;
+  OptionsService optionsService;
+
+  InputHandler _inputHandler;
+  WriteBuffer _writeBuffer;
+  MutableDisposable _windowsWrappingHeuristics;
+
+  Emitter<string> _onBinary;
+  func(func(string)->void)->IDisposable onBinary;
+  Emitter<string> _onData;
+  func(func(string)->void)->IDisposable onData;
+  VoidEmitter _onLineFeed;
+  func(func()->void)->IDisposable onLineFeed;
+  Emitter<IRenderEvent> _onRender;
+  func(func(IRenderEvent)->void)->IDisposable onRender;
+  Emitter<IBufferResizeEvent> _onResize;
+  func(func(IBufferResizeEvent)->void)->IDisposable onResize;
+  VoidEmitter _onWriteParsed;
+  func(func()->void)->IDisposable onWriteParsed;
+
+  /**
+   * Internally we track the source of the scroll but this is meaningless outside the library so
+   * it's filtered out.
+   */
+  Emitter<int>? _onScrollApi = null;
+  Emitter<IScrollEvent> _onScroll;
+
+  init(JsValue options) {
+    super();
+    this._windowsWrappingHeuristics = new MutableDisposable();
+    this._register(this._windowsWrappingHeuristics);
+    this._onBinary = new Emitter();
+    this._register(this._onBinary);
+    this.onBinary = this._onBinary.event;
+    this._onData = new Emitter();
+    this._register(this._onData);
+    this.onData = this._onData.event;
+    this._onLineFeed = new VoidEmitter();
+    this._register(this._onLineFeed);
+    this.onLineFeed = this._onLineFeed.event;
+    this._onRender = new Emitter();
+    this._register(this._onRender);
+    this.onRender = this._onRender.event;
+    this._onResize = new Emitter();
+    this._register(this._onResize);
+    this.onResize = this._onResize.event;
+    this._onWriteParsed = new VoidEmitter();
+    this._register(this._onWriteParsed);
+    this.onWriteParsed = this._onWriteParsed.event;
+    this._onScroll = new Emitter();
+    this._register(this._onScroll);
+
+    // Setup and initialize services
+    this.optionsService = new OptionsService(options);
+    this._register(this.optionsService);
+    this._logService = new LogService(this.optionsService);
+    this._register(this._logService);
+    this._bufferService = new BufferService(this.optionsService);
+    this._register(this._bufferService);
+    this.coreService = new CoreService(this._bufferService, this._logService, this.optionsService);
+    this._register(this.coreService);
+    this.mouseStateService = new MouseStateService();
+    this._register(this.mouseStateService);
+    this.unicodeService = new UnicodeService();
+    this._register(this.unicodeService);
+    this.unicodeService.register(new UnicodeV6());
+    this._charsetService = new CharsetService();
+    this._oscLinkService = new OscLinkService(this._bufferService);
+
+    // Register input handler and handle/forward events
+    this._inputHandler = new InputHandler(this._bufferService, this._charsetService, this.coreService, this._logService, this.optionsService, this._oscLinkService, this.mouseStateService, this.unicodeService);
+    this._register(this._inputHandler);
+    this._register(forwardVoidEvent(this._inputHandler.onLineFeed, this._onLineFeed));
+
+    // Setup WriteBuffer (upstream creates it after the listeners below; nothing fires in between)
+    InputHandler inputHandler = this._inputHandler;
+    this._writeBuffer = new WriteBuffer((string|Uint8Array data, bool? promiseResult) => inputHandler.parse(data, promiseResult));
+    this._register(this._writeBuffer);
+
+    // Setup listeners
+    this._register(forwardEvent(this._bufferService.onResize, this._onResize));
+    this._register(forwardEvent(this.coreService.onData, this._onData));
+    this._register(forwardEvent(this.coreService.onBinary, this._onBinary));
+    this._register(this.coreService.onRequestScrollToBottom(() => this.scrollToBottom(true)));
+    this._register(this.coreService.onUserInput(() => this._writeBuffer.handleUserInput()));
+    this._register(this.optionsService.onMultipleOptionChange(["windowsPty"], () => this._handleWindowsPtyOptionChange()));
+    this._register(this._bufferService.onScroll((int _e) => {
+      this._onScroll.fire(new IScrollEvent(this._bufferService.buffer().ydisp));
+      this._inputHandler.markRangeDirty(this._bufferService.buffer().scrollTop, this._bufferService.buffer().scrollBottom);
+    }));
+    this._register(forwardVoidEvent(this._writeBuffer.onWriteParsed, this._onWriteParsed));
+  }
+
+  func(func(int)->void)->IDisposable onScroll() {
+    Emitter<int>? api = this._onScrollApi;
+    if (api == null) {
+      Emitter<int> created = new Emitter();
+      this._register(created);
+      this._onScrollApi = created;
+      this._onScroll.event((IScrollEvent ev) => {
+        Emitter<int>? a = this._onScrollApi;
+        if (a != null) {
+          a.fire(ev.position);
+        }
+      });
+      return created.event;
+    }
+    return api.event;
+  }
+
+  int cols() { return this._bufferService.cols; }
+  int rows() { return this._bufferService.rows; }
+  BufferSet buffers() { return this._bufferService.buffers; }
+  JsValue options() { return this.optionsService.options; }
+  void setOptions(JsValue options) {
+    for (string key of objectKeys(options)) {
+      this.optionsService.options[key] = options[key];
+    }
+  }
+
+  void write(string|Uint8Array data, (func()->void)? callback = null) {
+    this._writeBuffer.write(data, callback);
+  }
+
+  /**
+   * Write data to terminal synchonously.
+   *
+   * This method is unreliable with async parser handlers, thus should not
+   * be used anymore. If you need blocking semantics on data input consider
+   * `write` with a callback instead.
+   *
+   * @deprecated Unreliable, will be removed soon.
+   */
+  void writeSync(string|Uint8Array data, int? maxSubsequentCalls = null) {
+    if (this._logService.logLevel() <= LogLevelEnum.WARN && !hasWriteSyncWarnHappened) {
+      this._logService.warn("writeSync is unreliable and will be removed soon.");
+      hasWriteSyncWarnHappened = true;
+    }
+    this._writeBuffer.writeSync(data, maxSubsequentCalls);
+  }
+
+  virtual void input(string data, bool wasUserInput = true) {
+    this.coreService.triggerDataEvent(data, wasUserInput);
+  }
+
+  virtual void resize(int x, int y) {
+    this._coreResize(x, y);
+  }
+
+  // The body of CoreTerminal.resize (what a subclass's `super.resize()` runs).
+  void _coreResize(int x, int y) {
+    x =if (x > MINIMUM_COLS) { x } else { MINIMUM_COLS };
+    y = if (y > MINIMUM_ROWS) { y } else { MINIMUM_ROWS };
+
+    // Flush pending writes before resize to avoid race conditions where async
+    // writes are processed with incorrect dimensions
+    this._writeBuffer.flushSync();
+
+    this._bufferService.resize(x, y);
+  }
+
+  /**
+   * Scroll the terminal down 1 row, creating a blank line.
+   * @param eraseAttr The attribute data to use the for blank line.
+   * @param isWrapped Whether the new line is wrapped from the previous line.
+   */
+  void scroll(AttributeData eraseAttr, bool isWrapped = false) {
+    this._bufferService.scroll(eraseAttr, isWrapped);
+  }
+
+  /**
+   * Scroll the display of the terminal
+   * @param disp The number of lines to scroll down (negative scroll up).
+   * @param suppressScrollEvent Don't emit the scroll event as scrollLines. This is used to avoid
+   * unwanted events being handled by the viewport when the event was triggered from the viewport
+   * originally.
+   */
+  void scrollLines(int disp, bool suppressScrollEvent = false) {
+    this._bufferService.scrollLines(disp, suppressScrollEvent);
+  }
+
+  void scrollPages(int pageCount) {
+    this.scrollLines(pageCount * (this.rows() - 1));
+  }
+
+  void scrollToTop() {
+    this.scrollLines(-this._bufferService.buffer().ydisp);
+  }
+
+  void scrollToBottom(bool disableSmoothScroll = false) {
+    this.scrollLines(this._bufferService.buffer().ybase - this._bufferService.buffer().ydisp);
+  }
+
+  void scrollToLine(int line) {
+    int scrollAmount = line - this._bufferService.buffer().ydisp;
+    if (scrollAmount != 0) {
+      this.scrollLines(scrollAmount);
+    }
+  }
+
+  /** Add handler for ESC escape sequence. See xterm.d.ts for details. */
+  IDisposable registerEscHandler(IFunctionIdentifier id, func()->bool|Task<bool> callback) {
+    return this._inputHandler.registerEscHandler(id, callback);
+  }
+
+  /** Add handler for DCS escape sequence. See xterm.d.ts for details. */
+  IDisposable registerDcsHandler(IFunctionIdentifier id, func(string, Params)->bool|Task<bool> callback) {
+    return this._inputHandler.registerDcsHandler(id, callback);
+  }
+
+  /** Add handler for CSI escape sequence. See xterm.d.ts for details. */
+  IDisposable registerCsiHandler(IFunctionIdentifier id, func(Params)->bool|Task<bool> callback) {
+    return this._inputHandler.registerCsiHandler(id, callback);
+  }
+
+  /** Add handler for OSC escape sequence. See xterm.d.ts for details. */
+  IDisposable registerOscHandler(int ident, func(string)->bool|Task<bool> callback) {
+    return this._inputHandler.registerOscHandler(ident, callback);
+  }
+
+  /** Add handler for APC escape sequence. See xterm.d.ts for details. */
+  IDisposable registerApcHandler(IFunctionIdentifier id, func(string)->bool|Task<bool> callback) {
+    return this._inputHandler.registerApcHandler(id, callback);
+  }
+
+  void _setup() {
+    this._handleWindowsPtyOptionChange();
+  }
+
+  virtual void reset() {
+    this._coreReset();
+  }
+
+  // The body of CoreTerminal.reset (what a subclass's `super.reset()` runs).
+  void _coreReset() {
+    this._inputHandler.reset();
+    this._bufferService.reset();
+    this._charsetService.reset();
+    this.coreService.reset();
+    this.mouseStateService.reset();
+  }
+
+  void _handleWindowsPtyOptionChange() {
+    bool value = false;
+    JsValue windowsPty = this.optionsService.rawOptions.windowsPty;
+    if (windowsPty.truthy() && windowsPty.backend != undefined && windowsPty.buildNumber != undefined) {
+      value = JS.strictEqual(windowsPty.backend, "conpty") && (windowsPty.buildNumber as float) < 21376.0;
+    }
+    if (value) {
+      this._enableWindowsWrappingHeuristics();
+    } else {
+      this._windowsWrappingHeuristics.clear();
+    }
+  }
+
+  void _enableWindowsWrappingHeuristics() {
+    if (this._windowsWrappingHeuristics.getValue() == null) {
+      IDisposable[] disposables = [];
+      BufferService bufferService = this._bufferService;
+      disposables.push(this.onLineFeed(() => updateWindowsModeWrappedState(bufferService)));
+      func()->bool|Task<bool> csiH = () => {
+        updateWindowsModeWrappedState(bufferService);
+        return false;
+      };
+      disposables.push(this._inputHandler.registerCsiHandler(new IFunctionIdentifier("H"), (Params _p) => csiH()));
+      this._windowsWrappingHeuristics.setValue(toDisposable(() => {
+        for (IDisposable d of disposables) {
+          d.dispose();
+        }
+      }));
+    }
+  }
+}

@@ -1,53 +1,30 @@
 // Port of src/common/TaskQueue.ts. logService is dropped (warnings go to console.warn).
 // Tasks return `true` to be called again, `false` when done (upstream `boolean | void`).
 // `IdleTaskQueue` is a factory function `newIdleTaskQueue()` (upstream: a class picked at load).
-import { consoleWarn, timeout, cancelTimeout } from "./Host";
+// Internals: no deadline object per callback; each queue keeps the current deadline as state
+// (end time or the host IdleDeadline) and its host callback is one closure made at construction.
+import { consoleWarn, timeout, cancelTimeout, performanceNow } from "./Host";
 
 extern JsValue globalThis;
-extern class Performance {
-  float now();
-}
-extern Performance performance;
-
-export sealed class ITaskDeadline {
-  virtual float timeRemaining() {
-    return 0.0;
-  }
-}
-
-class TimeoutDeadline extends ITaskDeadline {
-  float _end;
-  init(float duration) {
-    super();
-    this._end = performance.now() + duration;
-  }
-  override float timeRemaining() {
-    float r = this._end - performance.now();
-    return if (r > 0.0) { r } else { 0.0 };
-  }
-}
-
-class IdleDeadline extends ITaskDeadline {
-  JsValue _deadline;
-  init(JsValue deadline) {
-    super();
-    this._deadline = deadline;
-  }
-  override float timeRemaining() {
-    return this._deadline.timeRemaining() as float;
-  }
-}
 
 export sealed class TaskQueue {
   (func()->bool)[] _tasks = [];
   JsValue _idleCallback = undefined;
   int _i = 0;
 
-  virtual JsValue _requestCallback(func(ITaskDeadline)->void callback) {
+  init() { }
+
+  // Ask the host to call `_process` later; returns the handle.
+  virtual JsValue _requestCallback() {
     return undefined;
   }
 
   virtual void _cancelCallback(JsValue identifier) { }
+
+  // Time left in the current callback's deadline.
+  virtual float _timeRemaining() {
+    return 0.0;
+  }
 
   // Adds a task to the queue which will run in a future idle callback. Heavy tasks should split
   // their work and return `true` to get called again until the work is done.
@@ -78,21 +55,21 @@ export sealed class TaskQueue {
 
   void _start() {
     if (!this._idleCallback.truthy()) {
-      this._idleCallback = this._requestCallback((ITaskDeadline d) => this._process(d));
+      this._idleCallback = this._requestCallback();
     }
   }
 
-  void _process(ITaskDeadline deadline) {
+  void _process() {
     this._idleCallback = undefined;
     float longestTask = 0.0;
-    float lastDeadlineRemaining = deadline.timeRemaining();
+    float lastDeadlineRemaining = this._timeRemaining();
     while (this._i < this._tasks.length) {
-      float taskStart = performance.now();
+      float taskStart = performanceNow();
       if (!this._tasks[this._i]()) {
         this._i++;
       }
       // a clock change during a short task could give a negative duration; assume 1 msec
-      float taskDuration = performance.now() - taskStart;
+      float taskDuration = performanceNow() - taskStart;
       if (taskDuration < 1.0) {
         taskDuration = 1.0;
       }
@@ -101,7 +78,7 @@ export sealed class TaskQueue {
       }
       // Guess the following task will take a similar time to the longest task in this batch, allow
       // additional room to try avoid exceeding the deadline
-      float deadlineRemaining = deadline.timeRemaining();
+      float deadlineRemaining = this._timeRemaining();
       if (longestTask * 1.5 > deadlineRemaining) {
         // Warn when the time exceeding the deadline is over 20ms
         float over = lastDeadlineRemaining - taskDuration;
@@ -119,41 +96,60 @@ export sealed class TaskQueue {
 
 // Runs tasks over several setTimeout ticks, trying to maintain above 60 frames per second.
 export class PriorityTaskQueue extends TaskQueue {
+  float _deadlineEnd = 0.0;
+  func()->void _onTimeout;
+
   init() {
     super();
+    this._onTimeout = () => {
+      this._deadlineEnd = performanceNow() + 16.0;
+      this._process();
+    };
   }
 
-  override JsValue _requestCallback(func(ITaskDeadline)->void callback) {
-    return timeout(() => callback(new TimeoutDeadline(16.0)), 0.0);
+  override JsValue _requestCallback() {
+    return timeout(this._onTimeout, 0.0);
   }
 
   override void _cancelCallback(JsValue identifier) {
     cancelTimeout(identifier);
   }
+
+  override float _timeRemaining() {
+    float r = this._deadlineEnd - performanceNow();
+    return if (r > 0.0) { r } else { 0.0 };
+  }
 }
 
 class IdleTaskQueueInternal extends TaskQueue {
+  JsValue _deadline = undefined;
+  func(JsValue)->void _onIdle;
+
   init() {
     super();
+    this._onIdle = (JsValue d) => {
+      this._deadline = d;
+      this._process();
+    };
   }
 
-  override JsValue _requestCallback(func(ITaskDeadline)->void callback) {
-    return globalThis.requestIdleCallback((JsValue d) => callback(new IdleDeadline(d)));
+  override JsValue _requestCallback() {
+    return globalThis.requestIdleCallback(this._onIdle);
   }
 
   override void _cancelCallback(JsValue identifier) {
     globalThis.cancelIdleCallback(identifier);
   }
-}
 
-bool _hasIdleCallback() {
-  return globalThis.requestIdleCallback != undefined;
+  override float _timeRemaining() {
+    return this._deadline.timeRemaining() as float;
+  }
 }
 
 // Runs tasks over several idle callbacks, respecting the environment's idle deadline. Falls back
 // to a PriorityTaskQueue where idle callbacks are not supported.
 export TaskQueue newIdleTaskQueue() {
-  if (_hasIdleCallback()) {
+  if (globalThis.requestIdleCallback != undefined) {
     return new IdleTaskQueueInternal();
   }
   return new PriorityTaskQueue();

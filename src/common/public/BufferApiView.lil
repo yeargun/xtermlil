@@ -1,0 +1,60 @@
+// Port of src/common/public/BufferApiView.ts: the public IBuffer, a published class with upstream's
+// getters installed on its prototype. Upstream's `init(buffer)` (re-point the view) is `setBuffer`.
+import { Buffer } from "../buffer/Buffer";
+import { BufferLine } from "../buffer/BufferLine";
+import { CellData } from "../buffer/CellData";
+import { BufferLineApiView } from "./BufferLineApiView";
+import { defineGetter } from "../Host";
+
+export class BufferApiView {
+  Buffer _buffer;
+  string _type;
+  init(Buffer buffer, string type) {
+    this._buffer = buffer;
+    this._type = type;
+  }
+
+  BufferApiView setBuffer(Buffer buffer) {
+    this._buffer = buffer;
+    return this;
+  }
+
+  JsValue getLine(int y) {
+    BufferLine? line = this._buffer.lines.get(y);
+    if (line == null) {
+      return JS.undefined();
+    }
+    return new BufferLineApiView(line) as JsValue;
+  }
+
+  JsValue getNullCell() {
+    return new CellData() as JsValue;
+  }
+}
+export constructor BufferApiView;
+
+JsValue bufferProto = JS.get(BufferApiView, "prototype");
+defineGetter(bufferProto, "type", JS.method0((JsValue self) => {
+  BufferApiView v = JS.assume(self);
+  return v._type as JsValue;
+}));
+defineGetter(bufferProto, "cursorY", JS.method0((JsValue self) => {
+  BufferApiView v = JS.assume(self);
+  return v._buffer.y as JsValue;
+}));
+defineGetter(bufferProto, "cursorX", JS.method0((JsValue self) => {
+  BufferApiView v = JS.assume(self);
+  return v._buffer.x as JsValue;
+}));
+defineGetter(bufferProto, "viewportY", JS.method0((JsValue self) => {
+  BufferApiView v = JS.assume(self);
+  return v._buffer.ydisp as JsValue;
+}));
+defineGetter(bufferProto, "baseY", JS.method0((JsValue self) => {
+  BufferApiView v = JS.assume(self);
+  return v._buffer.ybase as JsValue;
+}));
+defineGetter(bufferProto, "length", JS.method0((JsValue self) => {
+  BufferApiView v = JS.assume(self);
+  return v._buffer.lines.length as JsValue;
+}));

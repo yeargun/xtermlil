@@ -493,7 +493,7 @@ export class BufferLine {
       outColumns.length = 0;
     }
     Uint32Array data = this._data;
-    string[] cellContents = [];
+    string result = "";
     while (startCol < end) {
       int content = data[startCol * CELL_INDICIES + CELL_CONTENT];
       int cp = content & Content.CODEPOINT_MASK;
@@ -502,7 +502,7 @@ export class BufferLine {
       } else {
         if (cp != 0) { stringFromCodePoint(cp) } else { WHITESPACE_CELL_CHAR }
       };
-      cellContents.push(chars);
+      result += chars;
       if (outColumns != null) {
         for (int i = 0; i < chars.length; ++i) {
           outColumns.push(startCol);
@@ -514,7 +514,6 @@ export class BufferLine {
     if (outColumns != null) {
       outColumns.push(startCol);
     }
-    string result = cellContents.join("");
     if (isCanonical) {
       this._cache = result;
       this._cacheValid = true;

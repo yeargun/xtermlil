@@ -1,0 +1,1140 @@
+// Core browser Terminal extending CoreTerminal: DOM mounting, CanvasRenderer, keyboard/IME/paste/copy,
+// mouse selection & tracking, wheel scroll, focus/blur, theme palette, and fit().
+
+import { CoreTerminal, IRenderEvent, IScrollEvent } from "../common/CoreTerminal";
+import { DEFAULT_ATTR_DATA, BufferLine } from "../common/buffer/BufferLine";
+import { Buffer } from "../common/buffer/Buffer";
+import { BufferActivateEvent } from "../common/buffer/BufferSet";
+import { Marker } from "../common/buffer/Marker";
+import { Emitter, VoidEmitter, forwardEvent, forwardVoidEvent } from "../common/Event";
+import { IDisposable, toDisposable } from "../common/Lifecycle";
+import { IRefreshRowsEvent, IColorRequest, ColorRequestType } from "../common/InputHandler";
+import { evaluateKeyboardEvent, KeyboardResult, KeyboardResultType } from "../common/input/Keyboard";
+import { ICoreMouseEvent, CoreMouseButton, CoreMouseAction } from "../common/services/MouseStateService";
+import { C0 } from "../common/data/EscapeSequences";
+import { isMac } from "../common/Platform";
+import { imin, imax, ifloor } from "../common/Host";
+import {
+  DomDocument, DomWindow, DomElement, DomCanvas, DomTextArea, DomEvent,
+  DomKeyboardEvent, DomMouseEvent, DomWheelEvent, DomRect,
+  getDocument, getWindow, createEl, createCanvas, createTextArea,
+  writeClipboardText, parseCssPixels
+} from "./Dom";
+import { TerminalPalette } from "./Theme";
+import { SelectionModel } from "./Selection";
+import { CanvasRenderer } from "./CanvasRenderer";
+
+export class IKeyEvent {
+  string key;
+  JsValue domEvent;
+  init(string key, JsValue domEvent) {
+    this.key = key;
+    this.domEvent = domEvent;
+  }
+}
+
+export class BrowserTerminal extends CoreTerminal {
+  VoidEmitter _onBell;
+  func(func()->void)->IDisposable onBell;
+  VoidEmitter _onCursorMove;
+  func(func()->void)->IDisposable onCursorMove;
+  Emitter<string> _onTitleChange;
+  func(func(string)->void)->IDisposable onTitleChange;
+  Emitter<IKeyEvent> _onKey;
+  func(func(IKeyEvent)->void)->IDisposable onKey;
+  VoidEmitter _onSelectionChange;
+  func(func()->void)->IDisposable onSelectionChange;
+  Emitter<string> _onA11yCharEmitter;
+  func(func(string)->void)->IDisposable onA11yChar;
+  Emitter<int> _onA11yTabEmitter;
+  func(func(int)->void)->IDisposable onA11yTab;
+
+  TerminalPalette _palette;
+  SelectionModel _selection;
+  CanvasRenderer? _renderer = null;
+
+  DomElement? element = null;
+  DomElement? _viewportEl = null;
+  DomElement? _scrollableEl = null;
+  DomElement? _screenEl = null;
+  DomElement? _helpersEl = null;
+  DomTextArea? textarea = null;
+  DomElement? _compositionView = null;
+  DomElement? _scrollbarEl = null;
+  DomElement? _sliderEl = null;
+
+  bool _focused = false;
+  bool _isComposing = false;
+  bool _draggingSelection = false;
+  bool _mouseDownInTerm = false;
+  bool _draggingScrollbar = false;
+  float _wheelAccumY = 0.0;
+  JsValue? _customKeyEventHandler = null;
+
+  init(JsValue options) {
+    super(options);
+    this._onBell = new VoidEmitter();
+    this._register(this._onBell);
+    this.onBell = this._onBell.event;
+    this._onCursorMove = new VoidEmitter();
+    this._register(this._onCursorMove);
+    this.onCursorMove = this._onCursorMove.event;
+    this._onTitleChange = new Emitter();
+    this._register(this._onTitleChange);
+    this.onTitleChange = this._onTitleChange.event;
+    this._onKey = new Emitter();
+    this._register(this._onKey);
+    this.onKey = this._onKey.event;
+    this._onSelectionChange = new VoidEmitter();
+    this._register(this._onSelectionChange);
+    this.onSelectionChange = this._onSelectionChange.event;
+    this._onA11yCharEmitter = new Emitter();
+    this._register(this._onA11yCharEmitter);
+    this.onA11yChar = this._onA11yCharEmitter.event;
+    this._onA11yTabEmitter = new Emitter();
+    this._register(this._onA11yTabEmitter);
+    this.onA11yTab = this._onA11yTabEmitter.event;
+
+    this._palette = new TerminalPalette(this.optionsService.rawOptions.theme);
+    this._selection = new SelectionModel();
+    this._register(toDisposable(() => this._selection.dispose()));
+    this._register(forwardVoidEvent(this._selection.onSelectionChange, this._onSelectionChange));
+
+    this._setup();
+
+    BrowserTerminal self = this;
+    this._register(this._inputHandler.onRequestBell(() => self.bell()));
+    this._register(this._inputHandler.onRequestReset(() => self.reset()));
+    this._register(forwardVoidEvent(this._inputHandler.onCursorMove, this._onCursorMove));
+    this._register(forwardEvent(this._inputHandler.onTitleChange, this._onTitleChange));
+    this._register(forwardEvent(this._inputHandler.onA11yChar, this._onA11yCharEmitter));
+    this._register(forwardEvent(this._inputHandler.onA11yTab, this._onA11yTabEmitter));
+    this._register(this._inputHandler.onRequestRefreshRows((IRefreshRowsEvent? e) => {
+      int start = 0;
+      int end = self.rows() - 1;
+      if (e != null) {
+        start = e.start;
+        end = e.end;
+      }
+      self._markRowsDirty(start, end);
+      self._onRender.fire(new IRenderEvent(start, end));
+    }));
+    this._register(this._inputHandler.onCursorMove(() => {
+      self._markCursorDirty();
+    }));
+    this._register(this._inputHandler.onRequestSyncScrollBar(() => {
+      self._markAllDirty();
+    }));
+    this._register(this._inputHandler.onColor((IColorRequest[] reqs) => {
+      self._handleColorRequests(reqs);
+    }));
+    this._register(this._onScroll.event((IScrollEvent _e) => {
+      self._markAllDirty();
+    }));
+    this._register(this.buffers().onBufferActivate((BufferActivateEvent _e) => {
+      self._selection.clearSelection();
+      self._markAllDirty();
+    }));
+    this._register(this.mouseStateService.onProtocolChange((int events) => {
+      DomElement? el = self.element;
+      if (el != null) {
+        el.classList.toggle("enable-mouse-events", events != 0);
+      }
+    }));
+    this._register(this.optionsService.onOptionChange((string key) => {
+      self._onOptionChanged(key);
+    }));
+  }
+
+  Buffer buffer() {
+    return this.buffers().active();
+  }
+
+  Marker[] markers() {
+    return this.buffer().markers;
+  }
+
+  Marker registerMarker(int cursorYOffset) {
+    return this.buffer().addMarker(this.buffer().ybase + this.buffer().y + cursorYOffset);
+  }
+
+  void bell() {
+    this._onBell.fire();
+  }
+
+  override void input(string data, bool wasUserInput = true) {
+    this.coreService.triggerDataEvent(data, wasUserInput);
+  }
+
+  void paste(string data) {
+    if (data.length == 0) {
+      return;
+    }
+    string normalized = data.split("\r\n").join("\r").split("\n").join("\r");
+    if (this.coreService.decPrivateModes.bracketedPasteMode && !this.optionsService.rawOptions.ignoreBracketedPasteMode) {
+      this.coreService.triggerDataEvent("\x1b[200~" + normalized + "\x1b[201~", true);
+    } else {
+      this.coreService.triggerDataEvent(normalized, true);
+    }
+  }
+
+  void open(DomElement parent) {
+    if (this.element != null) {
+      return;
+    }
+    DomDocument? docOpt = getDocument(this.optionsService.rawOptions.documentOverride);
+    if (docOpt == null) {
+      return;
+    }
+    DomDocument doc = docOpt;
+
+    // Exact VS Code / xterm.js DOM structure:
+    // <div dir="ltr" class="terminal xterm">
+    //   <div class="xterm-viewport"></div>
+    //   <div class="xterm-scrollable-element xterm-mac">
+    //     <div class="xterm-screen">
+    //       <div class="xterm-helpers">
+    //         <textarea class="xterm-helper-textarea" ...></textarea>
+    //         <div class="composition-view"></div>
+    //       </div>
+    //       <canvas class="xterm-link-layer"></canvas>
+    //       <canvas class="xterm-canvas"></canvas>
+    //     </div>
+    //     <div class="xterm-invisible xterm-scrollbar xterm-vertical">
+    //       <div class="xterm-slider"></div>
+    //     </div>
+    //   </div>
+    // </div>
+    DomElement root = createEl(doc, "div", "terminal xterm");
+    root.setAttribute("dir", "ltr");
+    if (this.optionsService.rawOptions.allowTransparency) {
+      root.classList.add("allow-transparency");
+    }
+
+    DomElement viewport = createEl(doc, "div", "xterm-viewport");
+    root.appendChild(viewport);
+
+    DomElement scrollable = createEl(doc, "div", "xterm-scrollable-element xterm-mac");
+    scrollable.setAttribute("role", "presentation");
+    scrollable.style.position = "relative";
+    root.appendChild(scrollable);
+
+    DomElement screen = createEl(doc, "div", "xterm-screen");
+    scrollable.appendChild(screen);
+
+    DomElement helpers = createEl(doc, "div", "xterm-helpers");
+    screen.appendChild(helpers);
+
+    DomTextArea ta = createTextArea(doc, "xterm-helper-textarea");
+    ta.setAttribute("aria-label", "Terminal input");
+    ta.setAttribute("aria-multiline", "false");
+    ta.setAttribute("autocomplete", "off");
+    ta.setAttribute("autocorrect", "off");
+    ta.setAttribute("autocapitalize", "off");
+    ta.setAttribute("spellcheck", "false");
+    ta.tabIndex = 0;
+    helpers.appendChild(ta);
+
+    DomElement comp = createEl(doc, "div", "composition-view");
+    helpers.appendChild(comp);
+
+    DomCanvas linkCanvas = createCanvas(doc, "xterm-link-layer");
+    linkCanvas.style.zIndex = "2";
+    screen.appendChild(linkCanvas);
+
+    DomCanvas mainCanvas = createCanvas(doc, "xterm-canvas");
+    screen.appendChild(mainCanvas);
+
+    DomElement scrollbar = createEl(doc, "div", "xterm-invisible xterm-scrollbar xterm-vertical");
+    scrollbar.setAttribute("role", "presentation");
+    scrollbar.setAttribute("aria-hidden", "true");
+    scrollbar.style.cssText = "position: absolute; width: 10px; right: 0px; top: 0px; z-index: 35;";
+    DomElement slider = createEl(doc, "div", "xterm-slider");
+    slider.style.cssText = "position: absolute; top: 0px; left: 0px; width: 10px; border-radius: 0px; transform: translate3d(0px, 0px, 0px); contain: strict;";
+    scrollbar.appendChild(slider);
+    scrollable.appendChild(scrollbar);
+
+    this.element = root;
+    this._viewportEl = viewport;
+    this._scrollableEl = scrollable;
+    this._screenEl = screen;
+    this._helpersEl = helpers;
+    this.textarea = ta;
+    this._compositionView = comp;
+    this._scrollbarEl = scrollbar;
+    this._sliderEl = slider;
+
+    this._applyThemeToDom();
+    parent.appendChild(root);
+
+    CanvasRenderer renderer = new CanvasRenderer(mainCanvas, linkCanvas, screen, scrollbar, slider);
+    BrowserTerminal self = this;
+    renderer.setFlushCallback(() => { self._renderFrame(); });
+    renderer.updateFont(this.optionsService.rawOptions);
+    renderer.resize(this.cols(), this.rows());
+    this._renderer = renderer;
+
+    this._attachDomEvents(root, ta, scrollbar);
+    this._syncHelperTextareaGeometry();
+
+    this._register(toDisposable(() => {
+      renderer.dispose();
+      root.remove();
+    }));
+
+    // Render initial frame immediately as well as via RAF.
+    this._renderFrame();
+  }
+
+  void _applyThemeToDom() {
+    string bg = if (this.optionsService.rawOptions.allowTransparency) { "transparent" } else { this._palette.background };
+    DomElement? root = this.element;
+    if (root != null) {
+      root.style.backgroundColor = bg;
+    }
+    DomElement? sc = this._scrollableEl;
+    if (sc != null) {
+      sc.style.backgroundColor = bg;
+    }
+    DomElement? vp = this._viewportEl;
+    if (vp != null) {
+      vp.style.backgroundColor = bg;
+    }
+  }
+
+  void _syncHelperTextareaGeometry() {
+    DomTextArea? ta = this.textarea;
+    CanvasRenderer? r = this._renderer;
+    if (ta == null || r == null) {
+      return;
+    }
+    int cw = r.cellWidth.ceil().toInt();
+    int ch = r.cellHeight;
+    ta.style.width = `${cw}px`;
+    ta.style.height = `${ch}px`;
+    ta.style.lineHeight = `${ch}px`;
+  }
+
+  void _attachDomEvents(DomElement root, DomTextArea ta, DomElement scrollbar) {
+    BrowserTerminal self = this;
+
+    func(DomEvent)->void onKeyDown = (DomEvent e) => { self._handleKeyDown(e as JsValue as DomKeyboardEvent); };
+    func(DomEvent)->void onInput = (DomEvent e) => { self._handleInput(e); };
+    func(DomEvent)->void onCompStart = (DomEvent e) => { self._handleCompositionStart(e); };
+    func(DomEvent)->void onCompUpdate = (DomEvent e) => { self._handleCompositionUpdate(e); };
+    func(DomEvent)->void onCompEnd = (DomEvent e) => { self._handleCompositionEnd(e); };
+    func(DomEvent)->void onPaste = (DomEvent e) => { self._handlePaste(e); };
+    func(DomEvent)->void onCopy = (DomEvent e) => { self._handleCopy(e); };
+    func(DomEvent)->void onFocus = (DomEvent e) => { self._handleFocus(); };
+    func(DomEvent)->void onBlur = (DomEvent e) => { self._handleBlur(); };
+    func(DomEvent)->void onMouseDown = (DomEvent e) => { self._handleMouseDown(e as JsValue as DomMouseEvent); };
+    func(DomEvent)->void onWheel = (DomEvent e) => { self._handleWheel(e as JsValue as DomWheelEvent); };
+    func(DomEvent)->void onScrollbarDown = (DomEvent e) => { self._handleScrollbarMouseDown(e as JsValue as DomMouseEvent); };
+    func(DomEvent)->void onWinMouseMove = (DomEvent e) => { self._handleWindowMouseMove(e as JsValue as DomMouseEvent); };
+    func(DomEvent)->void onWinMouseUp = (DomEvent e) => { self._handleWindowMouseUp(e as JsValue as DomMouseEvent); };
+
+    ta.addEventListener("keydown", onKeyDown);
+    ta.addEventListener("input", onInput);
+    ta.addEventListener("compositionstart", onCompStart);
+    ta.addEventListener("compositionupdate", onCompUpdate);
+    ta.addEventListener("compositionend", onCompEnd);
+    ta.addEventListener("paste", onPaste);
+    ta.addEventListener("copy", onCopy);
+    ta.addEventListener("focus", onFocus);
+    ta.addEventListener("blur", onBlur);
+
+    root.addEventListener("mousedown", onMouseDown);
+    root.addEventListener("wheel", onWheel);
+    scrollbar.addEventListener("mousedown", onScrollbarDown);
+
+    DomWindow? win = getWindow();
+    if (win != null) {
+      win.addEventListener("mousemove", onWinMouseMove);
+      win.addEventListener("mouseup", onWinMouseUp);
+      this._register(toDisposable(() => {
+        win.removeEventListener("mousemove", onWinMouseMove);
+        win.removeEventListener("mouseup", onWinMouseUp);
+      }));
+    }
+  }
+
+  void _renderFrame() {
+    CanvasRenderer? r = this._renderer;
+    if (r == null) {
+      return;
+    }
+    r.render(this.buffer(), this.coreService, this.optionsService.rawOptions, this._palette, this._selection);
+  }
+
+  void _markRowsDirty(int start, int end) {
+    CanvasRenderer? r = this._renderer;
+    if (r != null) {
+      r.markRowsDirty(start, end);
+    }
+  }
+
+  void _markAllDirty() {
+    CanvasRenderer? r = this._renderer;
+    if (r != null) {
+      r.markAllDirty();
+    }
+  }
+
+  void _markCursorDirty() {
+    CanvasRenderer? r = this._renderer;
+    if (r != null) {
+      Buffer buf = this.buffer();
+      int row = buf.ybase + buf.y - buf.ydisp;
+      if (row >= 0 && row < this.rows()) {
+        r.markRowsDirty(row, row);
+      } else {
+        r.scheduleRender();
+      }
+    }
+  }
+
+  bool _isBlinkEnabled() {
+    bool? decBlink = this.coreService.decPrivateModes.cursorBlink;
+    if (decBlink != null) {
+      return decBlink;
+    }
+    return this.optionsService.rawOptions.cursorBlink;
+  }
+
+  void _handleFocus() {
+    this._focused = true;
+    DomElement? root = this.element;
+    if (root != null) {
+      root.classList.add("focus");
+    }
+    CanvasRenderer? r = this._renderer;
+    if (r != null) {
+      r.setFocused(true, this._isBlinkEnabled(), this.optionsService.rawOptions.blinkIntervalDuration);
+    }
+    if (this.coreService.decPrivateModes.sendFocus) {
+      this.coreService.triggerDataEvent("\x1b[I", false);
+    }
+  }
+
+  void _handleBlur() {
+    this._focused = false;
+    DomElement? root = this.element;
+    if (root != null) {
+      root.classList.remove("focus");
+    }
+    CanvasRenderer? r = this._renderer;
+    if (r != null) {
+      r.setFocused(false, false, 0);
+    }
+    if (this.coreService.decPrivateModes.sendFocus) {
+      this.coreService.triggerDataEvent("\x1b[O", false);
+    }
+  }
+
+  void focus() {
+    DomTextArea? ta = this.textarea;
+    if (ta != null) {
+      ta.focus(object { preventScroll: true });
+    }
+  }
+
+  void blur() {
+    DomTextArea? ta = this.textarea;
+    if (ta != null) {
+      ta.blur();
+    }
+  }
+
+  void _handleKeyDown(DomKeyboardEvent ev) {
+    JsValue? custom = this._customKeyEventHandler;
+    if (custom != null) {
+      JsValue keep = custom(ev as JsValue);
+      if (JS.strictEqual(keep, false)) {
+        return;
+      }
+    }
+    if (this._isComposing || ev.isComposing || ev.key == "Process" || ev.keyCode == 229) {
+      return;
+    }
+    bool mac = isMac();
+
+    // Let VS Code / macOS Cmd shortcuts behave cleanly.
+    if (mac && ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+      string low = ev.key.toLowerCase();
+      if (low == "c" && !ev.shiftKey) {
+        if (this.hasSelection()) {
+          writeClipboardText(this.getSelection());
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+        return;
+      }
+      if (low == "v" && !ev.shiftKey) {
+        // Allow browser native paste event on the helper textarea.
+        return;
+      }
+      if (low == "a" && !ev.shiftKey) {
+        this.selectAll();
+        ev.preventDefault();
+        return;
+      }
+      // Cmd+K, Cmd+P, Cmd+Shift+P, Cmd+J, Cmd+\, etc.: leave for host workbench.
+      return;
+    }
+
+    // Let Ctrl+` and Ctrl+Shift+` bubble to VS Code toggle/new terminal commands.
+    if (ev.ctrlKey && !ev.altKey && !ev.metaKey && (ev.code == "Backquote" || ev.key == "`" || ev.key == "~")) {
+      return;
+    }
+
+    // Fast path for plain printable single-character keys (including Space and any layout/synthetic key).
+    // All non-printable DOM keys ("Enter", "Tab", "Escape", "Backspace", "F1".."F12", "ArrowUp", "Dead", etc.)
+    // have ev.key.length > 1, so this never intercepts special keys or Ctrl/Cmd/Alt-meta chords.
+    if (ev.key.length == 1 && !ev.ctrlKey && !ev.metaKey) {
+      if (!ev.altKey || (mac && !this.optionsService.rawOptions.macOptionIsMeta)) {
+        if (this._selection.clearSelection()) {
+          this._markAllDirty();
+        }
+        this._onKey.fire(new IKeyEvent(ev.key, ev as JsValue));
+        this.coreService.triggerDataEvent(ev.key, true);
+        CanvasRenderer? r = this._renderer;
+        if (r != null) {
+          r.resetBlink(this._isBlinkEnabled(), this.optionsService.rawOptions.blinkIntervalDuration);
+        }
+        ev.preventDefault();
+        DomTextArea? ta = this.textarea;
+        if (ta != null) {
+          ta.value = "";
+        }
+        return;
+      }
+    }
+
+    // Standard xterm keyboard encoding (special keys, Ctrl+A..Z, Alt/Meta chords, arrows, F1-F12).
+    KeyboardResult result = evaluateKeyboardEvent(
+      ev as JsValue,
+      this.coreService.decPrivateModes.applicationCursorKeys,
+      mac,
+      this.optionsService.rawOptions.macOptionIsMeta
+    );
+
+    if (result.type == KeyboardResultType.SELECT_ALL) {
+      this.selectAll();
+      ev.preventDefault();
+      return;
+    }
+    if (result.type == KeyboardResultType.PAGE_UP) {
+      this.scrollPages(-1);
+      ev.preventDefault();
+      return;
+    }
+    if (result.type == KeyboardResultType.PAGE_DOWN) {
+      this.scrollPages(1);
+      ev.preventDefault();
+      return;
+    }
+
+    string? keyStr = result.key;
+    if (keyStr != null) {
+      if (this._selection.clearSelection()) {
+        this._markAllDirty();
+      }
+      this._onKey.fire(new IKeyEvent(keyStr, ev as JsValue));
+      this.coreService.triggerDataEvent(keyStr, true);
+      CanvasRenderer? r = this._renderer;
+      if (r != null) {
+        r.resetBlink(this._isBlinkEnabled(), this.optionsService.rawOptions.blinkIntervalDuration);
+      }
+      ev.preventDefault();
+      DomTextArea? ta = this.textarea;
+      if (ta != null) {
+        ta.value = "";
+      }
+      return;
+    }
+
+    // Non-macOS Ctrl+Shift+C / Ctrl+Shift+V copy/paste convenience.
+    if (!mac && ev.ctrlKey && ev.shiftKey && !ev.altKey && !ev.metaKey) {
+      string low = ev.key.toLowerCase();
+      if (low == "c" && this.hasSelection()) {
+        writeClipboardText(this.getSelection());
+        ev.preventDefault();
+        return;
+      }
+    }
+
+    if (result.cancel) {
+      ev.preventDefault();
+    }
+  }
+
+  void _handleInput(DomEvent _e) {
+    if (this._isComposing) {
+      return;
+    }
+    DomTextArea? ta = this.textarea;
+    if (ta == null) {
+      return;
+    }
+    string val = ta.value;
+    if (val.length > 0) {
+      ta.value = "";
+      if (this._selection.clearSelection()) {
+        this._markAllDirty();
+      }
+      this.coreService.triggerDataEvent(val, true);
+    }
+  }
+
+  void _handleCompositionStart(DomEvent _e) {
+    this._isComposing = true;
+    DomElement? comp = this._compositionView;
+    CanvasRenderer? r = this._renderer;
+    if (comp != null && r != null) {
+      Buffer buf = this.buffer();
+      int row = buf.ybase + buf.y - buf.ydisp;
+      comp.style.left = `${(buf.x * r.cellWidth).round().toInt()}px`;
+      comp.style.top = `${imax(0, row) * r.cellHeight}px`;
+      comp.style.fontFamily = this.optionsService.rawOptions.fontFamily;
+      comp.style.fontSize = `${this.optionsService.rawOptions.fontSize}px`;
+      comp.style.lineHeight = `${r.cellHeight}px`;
+      comp.style.backgroundColor = this._palette.background;
+      comp.style.color = this._palette.foreground;
+      comp.textContent = "";
+      comp.classList.add("active");
+    }
+  }
+
+  void _handleCompositionUpdate(DomEvent e) {
+    DomElement? comp = this._compositionView;
+    if (comp != null) {
+      JsValue data = (e as JsValue).data;
+      if (typeof data == "string") {
+        comp.textContent = data as string;
+      }
+    }
+  }
+
+  void _handleCompositionEnd(DomEvent e) {
+    this._isComposing = false;
+    DomElement? comp = this._compositionView;
+    if (comp != null) {
+      comp.classList.remove("active");
+      comp.textContent = "";
+    }
+    DomTextArea? ta = this.textarea;
+    string text = "";
+    JsValue data = (e as JsValue).data;
+    if (typeof data == "string") {
+      text = data as string;
+    }
+    if (ta != null) {
+      if (text.length == 0 && ta.value.length > 0) {
+        text = ta.value;
+      }
+      ta.value = "";
+    }
+    if (text.length > 0) {
+      if (this._selection.clearSelection()) {
+        this._markAllDirty();
+      }
+      this.coreService.triggerDataEvent(text, true);
+    }
+  }
+
+  void _handlePaste(DomEvent e) {
+    JsValue cd = (e as JsValue).clipboardData;
+    if (cd != null && cd != undefined) {
+      JsValue textVal = cd.getData("text/plain");
+      if (typeof textVal == "string") {
+        string text = textVal as string;
+        if (text.length > 0) {
+          e.preventDefault();
+          this.paste(text);
+        }
+      }
+    }
+  }
+
+  void _handleCopy(DomEvent e) {
+    if (!this.hasSelection()) {
+      return;
+    }
+    JsValue cd = (e as JsValue).clipboardData;
+    if (cd != null && cd != undefined) {
+      cd.setData("text/plain", this.getSelection());
+      e.preventDefault();
+    }
+  }
+
+  // ---- Mouse & scroll ----
+
+  int _colFromClientX(float clientX) {
+    DomElement? screen = this._screenEl;
+    CanvasRenderer? r = this._renderer;
+    if (screen == null || r == null) {
+      return 0;
+    }
+    DomRect rect = screen.getBoundingClientRect();
+    int col = ifloor((clientX - rect.left) / r.cellWidth);
+    return imax(0, imin(col, this.cols() - 1));
+  }
+
+  int _rowFromClientY(float clientY) {
+    DomElement? screen = this._screenEl;
+    CanvasRenderer? r = this._renderer;
+    if (screen == null || r == null) {
+      return 0;
+    }
+    DomRect rect = screen.getBoundingClientRect();
+    return ifloor((clientY - rect.top) / r.cellHeight);
+  }
+
+  bool _shouldReportMouse(DomMouseEvent ev) {
+    if (!this.mouseStateService.areMouseEventsActive()) {
+      return false;
+    }
+    if (ev.shiftKey) {
+      return false;
+    }
+    if (this.optionsService.rawOptions.mouseEventsRequireAlt && !ev.altKey) {
+      return false;
+    }
+    if (isMac() && this.optionsService.rawOptions.macOptionClickForcesSelection && ev.altKey) {
+      return false;
+    }
+    return true;
+  }
+
+  int _mouseButton(int domButton) {
+    if (domButton == 0) { return CoreMouseButton.LEFT; }
+    if (domButton == 1) { return CoreMouseButton.MIDDLE; }
+    if (domButton == 2) { return CoreMouseButton.RIGHT; }
+    return CoreMouseButton.NONE;
+  }
+
+  bool _sendMouseEvent(DomMouseEvent ev, int button, int action) {
+    DomElement? screen = this._screenEl;
+    CanvasRenderer? r = this._renderer;
+    if (screen == null || r == null) {
+      return false;
+    }
+    DomRect rect = screen.getBoundingClientRect();
+    int px = imax(0, (ev.clientX - rect.left).floor().toInt());
+    int py = imax(0, (ev.clientY - rect.top).floor().toInt());
+    int col = imax(0, imin(ifloor((ev.clientX - rect.left) / r.cellWidth), this.cols() - 1)) + 1;
+    int row = imax(0, imin(ifloor((ev.clientY - rect.top) / r.cellHeight), this.rows() - 1)) + 1;
+    ICoreMouseEvent me = new ICoreMouseEvent(col, row, px, py, button, action, ev.ctrlKey, ev.altKey, ev.shiftKey);
+    if (!this.mouseStateService.restrictMouseEvent(me)) {
+      return false;
+    }
+    string encoded = this.mouseStateService.encodeMouseEvent(me);
+    if (encoded.length > 0) {
+      this.coreService.triggerDataEvent(encoded, true);
+      return true;
+    }
+    return false;
+  }
+
+  void _handleMouseDown(DomMouseEvent ev) {
+    this.focus();
+    if (this._draggingScrollbar) {
+      return;
+    }
+    if (this._shouldReportMouse(ev)) {
+      int btn = this._mouseButton(ev.button);
+      if (btn != CoreMouseButton.NONE) {
+        this._mouseDownInTerm = true;
+        this._sendMouseEvent(ev, btn, CoreMouseAction.DOWN);
+        ev.preventDefault();
+        return;
+      }
+    }
+    if (ev.button != 0) {
+      return;
+    }
+    int col = this._colFromClientX(ev.clientX);
+    int viewRow = imax(0, imin(this._rowFromClientY(ev.clientY), this.rows() - 1));
+    int bufRow = this.buffer().ydisp + viewRow;
+
+    if (ev.detail == 2) {
+      this._selection.selectWordAt(col, bufRow, this.buffer(), this.cols(), this.optionsService.rawOptions.wordSeparator);
+    } else if (ev.detail >= 3) {
+      this._selection.selectLineAt(bufRow, this.buffer(), this.cols());
+    } else {
+      bool had = this._selection.hasSelection();
+      this._selection.startChar(col, bufRow);
+      if (had) {
+        this._onSelectionChange.fire();
+      }
+    }
+    this._draggingSelection = true;
+    this._markAllDirty();
+    ev.preventDefault();
+  }
+
+  void _handleWindowMouseMove(DomMouseEvent ev) {
+    if (this._draggingScrollbar) {
+      this._scrollToScrollbarClientY(ev.clientY);
+      return;
+    }
+    if (this._draggingSelection) {
+      int viewRow = this._rowFromClientY(ev.clientY);
+      if (viewRow < 0) {
+        this.scrollLines(-1);
+        viewRow = 0;
+      } else if (viewRow >= this.rows()) {
+        this.scrollLines(1);
+        viewRow = this.rows() - 1;
+      }
+      int col = this._colFromClientX(ev.clientX);
+      // Include trailing edge when mouse is past the right edge of the last column.
+      DomElement? screen = this._screenEl;
+      CanvasRenderer? r = this._renderer;
+      if (screen != null && r != null) {
+        DomRect rect = screen.getBoundingClientRect();
+        if (ev.clientX - rect.left >= this.cols() * r.cellWidth) {
+          col = this.cols();
+        }
+      }
+      int bufRow = this.buffer().ydisp + viewRow;
+      this._selection.updateDrag(col, bufRow, this.buffer(), this.cols(), this.optionsService.rawOptions.wordSeparator);
+      this._markAllDirty();
+      return;
+    }
+    if (this._mouseDownInTerm && this._shouldReportMouse(ev)) {
+      int btn = CoreMouseButton.NONE;
+      if ((ev.buttons & 1) != 0) { btn = CoreMouseButton.LEFT; }
+      else if ((ev.buttons & 4) != 0) { btn = CoreMouseButton.MIDDLE; }
+      else if ((ev.buttons & 2) != 0) { btn = CoreMouseButton.RIGHT; }
+      this._sendMouseEvent(ev, btn, CoreMouseAction.MOVE);
+    }
+  }
+
+  void _handleWindowMouseUp(DomMouseEvent ev) {
+    if (this._draggingScrollbar) {
+      this._draggingScrollbar = false;
+      return;
+    }
+    if (this._draggingSelection) {
+      this._draggingSelection = false;
+      this._markAllDirty();
+    }
+    if (this._mouseDownInTerm) {
+      this._mouseDownInTerm = false;
+      if (this._shouldReportMouse(ev)) {
+        int btn = this._mouseButton(ev.button);
+        if (btn != CoreMouseButton.NONE) {
+          this._sendMouseEvent(ev, btn, CoreMouseAction.UP);
+        }
+      }
+    }
+  }
+
+  void _handleScrollbarMouseDown(DomMouseEvent ev) {
+    if (ev.button != 0) {
+      return;
+    }
+    ev.preventDefault();
+    ev.stopPropagation();
+    this._draggingScrollbar = true;
+    this._scrollToScrollbarClientY(ev.clientY);
+  }
+
+  void _scrollToScrollbarClientY(float clientY) {
+    DomElement? sb = this._scrollbarEl;
+    if (sb == null) {
+      return;
+    }
+    Buffer buf = this.buffer();
+    if (buf.ybase <= 0) {
+      return;
+    }
+    DomRect rect = sb.getBoundingClientRect();
+    if (rect.height <= 0.0) {
+      return;
+    }
+    float frac = (clientY - rect.top) / rect.height;
+    if (frac < 0.0) { frac = 0.0; }
+    if (frac > 1.0) { frac = 1.0; }
+    int target = (frac * buf.ybase).round().toInt();
+    this.scrollToLine(target);
+  }
+
+  void _handleWheel(DomWheelEvent ev) {
+    if (!this.mouseStateService.allowCustomWheelEvent(ev as JsValue)) {
+      return;
+    }
+    if (ev.deltaY == 0.0) {
+      return;
+    }
+    if (this._shouldReportMouse(ev)) {
+      int action = if (ev.deltaY < 0.0) { CoreMouseAction.UP } else { CoreMouseAction.DOWN };
+      this._sendMouseEvent(ev, CoreMouseButton.WHEEL, action);
+      ev.preventDefault();
+      return;
+    }
+
+    CanvasRenderer? r = this._renderer;
+    float cellH = if (r != null) { r.cellHeight * 1.0 } else { 16.0 };
+    float sens = this.optionsService.rawOptions.scrollSensitivity;
+    if (ev.altKey) {
+      sens = sens * this.optionsService.rawOptions.fastScrollSensitivity;
+    }
+    int lines = 0;
+    if (ev.deltaMode == 1) {
+      lines = (ev.deltaY * sens).round().toInt();
+    } else if (ev.deltaMode == 2) {
+      lines = (ev.deltaY * (this.rows() - 1) * sens).round().toInt();
+    } else {
+      this._wheelAccumY = this._wheelAccumY + ev.deltaY * sens;
+      float lineDelta = this._wheelAccumY / cellH;
+      if (lineDelta >= 1.0 || lineDelta <= -1.0) {
+        lines = if (lineDelta > 0.0) { lineDelta.floor().toInt() } else { lineDelta.ceil().toInt() };
+        this._wheelAccumY = this._wheelAccumY - lines * cellH;
+      }
+    }
+    if (lines == 0) {
+      ev.preventDefault();
+      return;
+    }
+
+    // On alternate screen (vim, less, man), translate wheel to Up/Down cursor keys.
+    if (this.buffers().active() == this.buffers().alt()) {
+      bool app = this.coreService.decPrivateModes.applicationCursorKeys;
+      string seq = if (lines < 0) {
+        if (app) { C0.ESC + "OA" } else { C0.ESC + "[A" }
+      } else {
+        if (app) { C0.ESC + "OB" } else { C0.ESC + "[B" }
+      };
+      int count = imin(10, if (lines < 0) { -lines } else { lines });
+      string out = "";
+      for (int i = 0; i < count; i++) {
+        out = out + seq;
+      }
+      this.coreService.triggerDataEvent(out, true);
+      ev.preventDefault();
+      return;
+    }
+
+    this.scrollLines(lines);
+    ev.preventDefault();
+  }
+
+  // ---- Selection API ----
+
+  bool hasSelection() {
+    return this._selection.hasSelection();
+  }
+
+  string getSelection() {
+    return this._selection.getSelection(this.buffer(), this.cols());
+  }
+
+  JsValue getSelectionPosition() {
+    return this._selection.getSelectionPosition();
+  }
+
+  void clearSelection() {
+    if (this._selection.clearSelection()) {
+      this._markAllDirty();
+    }
+  }
+
+  void select(int col, int row, int length) {
+    this._selection.select(col, row, length, this.cols());
+    this._markAllDirty();
+  }
+
+  void selectAll() {
+    this._selection.selectAll(this.buffer(), this.cols());
+    this._markAllDirty();
+  }
+
+  void selectLines(int start, int end) {
+    this._selection.selectLines(start, end, this.buffer(), this.cols());
+    this._markAllDirty();
+  }
+
+  // ---- Theme, options, resize, fit, clear, reset ----
+
+  void setTheme(JsValue theme) {
+    this.optionsService.setOption("theme", theme);
+  }
+
+  void setOption(string key, JsValue value) {
+    this.optionsService.setOption(key, value);
+  }
+
+  JsValue getOption(string key) {
+    return this.optionsService.getOption(key);
+  }
+
+  void _onOptionChanged(string key) {
+    if (key == "theme") {
+      this._palette.applyTheme(this.optionsService.rawOptions.theme);
+      this._applyThemeToDom();
+      this._markAllDirty();
+      return;
+    }
+    if (key == "allowTransparency") {
+      DomElement? root = this.element;
+      if (root != null) {
+        root.classList.toggle("allow-transparency", this.optionsService.rawOptions.allowTransparency);
+      }
+      this._applyThemeToDom();
+      this._markAllDirty();
+      return;
+    }
+    if (key == "fontFamily" || key == "fontSize" || key == "fontWeight" || key == "fontWeightBold" || key == "lineHeight" || key == "letterSpacing") {
+      CanvasRenderer? r = this._renderer;
+      if (r != null) {
+        r.updateFont(this.optionsService.rawOptions);
+        r.resize(this.cols(), this.rows());
+        this._syncHelperTextareaGeometry();
+      }
+      return;
+    }
+    if (key == "cursorBlink" || key == "blinkIntervalDuration") {
+      CanvasRenderer? r = this._renderer;
+      if (r != null) {
+        r.setFocused(this._focused, this._isBlinkEnabled(), this.optionsService.rawOptions.blinkIntervalDuration);
+      }
+      return;
+    }
+    if (key == "cursorStyle" || key == "cursorWidth" || key == "cursorInactiveStyle" || key == "drawBoldTextInBrightColors") {
+      this._markAllDirty();
+    }
+  }
+
+  void _handleColorRequests(IColorRequest[] reqs) {
+    bool changed = false;
+    for (IColorRequest req of reqs) {
+      if (req.type == ColorRequestType.SET) {
+        int? idx = req.index;
+        int[]? col = req.color;
+        if (idx != null && col != null && col.length >= 3) {
+          this._palette.setDynamicColor(idx, col[0], col[1], col[2]);
+          changed = true;
+        }
+      } else if (req.type == ColorRequestType.RESTORE) {
+        this._palette.restoreDynamicColor(req.index);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this._applyThemeToDom();
+      this._markAllDirty();
+    }
+  }
+
+  override void resize(int x, int y) {
+    int nx = imax(2, x);
+    int ny = imax(1, y);
+    if (nx == this.cols() && ny == this.rows()) {
+      CanvasRenderer? r = this._renderer;
+      if (r != null) {
+        r.resize(nx, ny);
+      }
+      return;
+    }
+    this._selection.clearSelection();
+    this._coreResize(nx, ny);
+    CanvasRenderer? r = this._renderer;
+    if (r != null) {
+      r.resize(this.cols(), this.rows());
+    }
+  }
+
+  // Computes exact cols and rows for a pixel container and calls resize().
+  // When width/height are <= 0, measures the parent element.
+  JsValue fit(int width, int height) {
+    CanvasRenderer? r = this._renderer;
+    if (r == null) {
+      return object { cols: this.cols(), rows: this.rows() };
+    }
+    float w = width * 1.0;
+    float h = height * 1.0;
+    DomElement? root = this.element;
+    if ((w <= 0.0 || h <= 0.0) && root != null) {
+      DomElement? parent = root.parentElement;
+      if (parent != null) {
+        if (w <= 0.0) { w = parent.clientWidth * 1.0; }
+        if (h <= 0.0) { h = parent.clientHeight * 1.0; }
+      }
+    }
+    float padX = 10.0; // reserve space for vertical scrollbar
+    float padY = 0.0;
+    DomWindow? win = getWindow();
+    if (root != null && win != null) {
+      JsValue cs = win.getComputedStyle(root);
+      if (cs != null && cs != undefined) {
+        padX = padX + parseCssPixels(cs.paddingLeft as string) + parseCssPixels(cs.paddingRight as string);
+        padY = padY + parseCssPixels(cs.paddingTop as string) + parseCssPixels(cs.paddingBottom as string);
+      }
+    }
+    float availW = w - padX;
+    float availH = h - padY;
+    if (availW < r.cellWidth * 2.0) {
+      availW = r.cellWidth * 2.0;
+    }
+    if (availH < r.cellHeight * 1.0) {
+      availH = r.cellHeight * 1.0;
+    }
+    int newCols = imax(2, ifloor(availW / r.cellWidth));
+    int newRows = imax(1, ifloor(availH / r.cellHeight));
+    this.resize(newCols, newRows);
+    return object { cols: this.cols(), rows: this.rows() };
+  }
+
+  void refresh(int start, int end) {
+    this._markRowsDirty(start, end);
+  }
+
+  void clear() {
+    Buffer buffer = this.buffer();
+    buffer.clearAllMarkers();
+    BufferLine? keep = buffer.lines.get(buffer.ybase + buffer.y);
+    buffer.lines.set(0, keep);
+    buffer.lines.setLength(1);
+    buffer.ydisp = 0;
+    buffer.ybase = 0;
+    buffer.y = 0;
+    for (int i = 1; i < this.rows(); i++) {
+      buffer.lines.push(buffer.getBlankLine(DEFAULT_ATTR_DATA));
+    }
+    this._selection.clearSelection();
+    this._onScroll.fire(new IScrollEvent(buffer.ydisp));
+    this._markAllDirty();
+  }
+
+  override void reset() {
+    this.options().rows = this.rows();
+    this.options().cols = this.cols();
+    this._selection.clearSelection();
+    this._palette.restoreDynamicColor(null);
+    this._applyThemeToDom();
+    this._setup();
+    this._coreReset();
+    this._markAllDirty();
+  }
+
+  void attachCustomKeyEventHandler(JsValue handler) {
+    if (handler == null || handler == undefined) {
+      this._customKeyEventHandler = null;
+    } else {
+      this._customKeyEventHandler = handler;
+    }
+  }
+
+  void attachCustomWheelEventHandler(JsValue handler) {
+    if (handler == null || handler == undefined) {
+      this.mouseStateService.setCustomWheelEventHandler(null);
+    } else {
+      this.mouseStateService.setCustomWheelEventHandler((JsValue ev) => {
+        JsValue res = handler(ev);
+        return !JS.strictEqual(res, false);
+      });
+    }
+  }
+}

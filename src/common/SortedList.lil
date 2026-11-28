@@ -49,16 +49,27 @@ export class SortedList<T> {
 
   T[] _insertedValues = [];
   TaskQueue _flushInsertedTask;
+  func()->bool _flushInsertedFn;
   bool _isFlushingInserted = false;
 
   int[] _deletedIndices = [];
   TaskQueue _flushDeletedTask;
+  func()->bool _flushDeletedFn;
   bool _isFlushingDeleted = false;
 
   init(func(T)->int getKey) {
     this._getKey = getKey;
     this._flushInsertedTask = newIdleTaskQueue();
     this._flushDeletedTask = newIdleTaskQueue();
+    // one closure per list, not per batch
+    this._flushInsertedFn = () => {
+      this._flushInserted();
+      return false;
+    };
+    this._flushDeletedFn = () => {
+      this._flushDeleted();
+      return false;
+    };
   }
 
   void clear() {
@@ -74,10 +85,7 @@ export class SortedList<T> {
   void insert(T value) {
     this._flushCleanupDeleted();
     if (this._insertedValues.length == 0) {
-      this._flushInsertedTask.enqueue(() => {
-        this._flushInserted();
-        return false;
-      });
+      this._flushInsertedTask.enqueue(this._flushInsertedFn);
     }
     this._insertedValues.push(value);
   }
@@ -128,10 +136,7 @@ export class SortedList<T> {
     while (true) {
       if (this._array[i] == value) {
         if (this._deletedIndices.length == 0) {
-          this._flushDeletedTask.enqueue(() => {
-            this._flushDeleted();
-            return false;
-          });
+          this._flushDeletedTask.enqueue(this._flushDeletedFn);
         }
         this._deletedIndices.push(i);
         return true;

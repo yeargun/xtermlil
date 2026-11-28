@@ -1,6 +1,6 @@
 // Port of src/common/buffer/Buffer.ts. logService is dropped.
 // Getters as methods: hasScrollback(), isCursorInViewport(); private _isReflowEnabled().
-// `tabs` is a Map<int, bool>. `savedCharset(s)` use CharsetService's `Map<string, string>?` (null =
+// `tabs` is a Map<int, bool>. `savedCharset(s)` use CharsetService's `Int32Array?` (null =
 // no charset; upstream DEFAULT_CHARSET is undefined at that point, see data/Charsets).
 // MAX_BUFFER_SIZE is int32 max (upstream 2^32 - 1); the scrollback option is clamped there too.
 import { CircularList, IInsertEvent, IDeleteEvent } from "../CircularList";
@@ -19,6 +19,7 @@ import { BufferService } from "../services/BufferService";
 
 export const int MAX_BUFFER_SIZE = 2147483647; // upstream 2^32 - 1; int32 here
 
+// A class, not a struct: the JS backend cannot pass an exported struct across modules.
 export class WrappedRange {
   int first;
   int last;
@@ -28,14 +29,7 @@ export class WrappedRange {
   }
 }
 
-class InsertGroup {
-  int start;
-  BufferLine[] newLines;
-  init(int start, BufferLine[] newLines) {
-    this.start = start;
-    this.newLines = newLines;
-  }
-}
+struct InsertGroup { int start; BufferLine[] newLines; }
 
 // A terminal buffer: text content, cursor position and scroll position.
 export class Buffer extends Disposable {
@@ -50,8 +44,8 @@ export class Buffer extends Disposable {
   int savedY = 0;
   int savedX = 0;
   AttributeData savedCurAttrData = DEFAULT_ATTR_DATA.clone();
-  Map<string, string>? savedCharset = null;
-  (Map<string, string>?)[] savedCharsets = [];
+  Int32Array? savedCharset = null;
+  (Int32Array?)[] savedCharsets = [];
   int savedGlevel = 0;
   bool savedOriginMode = false;
   bool savedWraparoundMode = true;
@@ -62,6 +56,7 @@ export class Buffer extends Disposable {
   int _rows;
   bool _isClearing = false;
   TaskQueue _memoryCleanupQueue;
+  func()->bool _memoryCleanupTask;
   int _memoryCleanupPosition = 0;
   bool _hasScrollback;
   OptionsService _optionsService;
@@ -79,6 +74,7 @@ export class Buffer extends Disposable {
     this.scrollBottom = this._rows - 1;
     this.setupTabStops();
     this._memoryCleanupQueue = newIdleTaskQueue();
+    this._memoryCleanupTask = () => this._batchedMemoryCleanup();
     this._register(toDisposable(() => this._memoryCleanupQueue.clear()));
     this._register(toDisposable(() => this.clearAllMarkers()));
   }
@@ -308,7 +304,7 @@ export class Buffer extends Disposable {
     float lineCount = this.lines.length;
     if (dirty > 0.1 * lineCount) {
       this._memoryCleanupPosition = 0;
-      this._memoryCleanupQueue.enqueue(() => this._batchedMemoryCleanup());
+      this._memoryCleanupQueue.enqueue(this._memoryCleanupTask);
     }
   }
 
@@ -449,7 +445,7 @@ export class Buffer extends Disposable {
       if (newLines.length > 0) {
         // countToInsert here gets the actual index, taking into account other inserted items.
         // using this we can iterate through the list forwards
-        toInsert.push(new InsertGroup(y + wrappedLines.length + countToInsert, newLines));
+        toInsert.push(InsertGroup{y + wrappedLines.length + countToInsert, newLines});
         countToInsert += newLines.length;
       }
       for (int i = 0; i < newLines.length; i++) {

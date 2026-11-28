@@ -1,0 +1,52 @@
+// The public IMarker. Upstream hands out the internal Marker itself; here each Marker gets one
+// published view (kept in a map while the marker lives, so the same marker is the same object):
+// `id`, `line`, `isDisposed`, `onDispose` getters and `dispose()`.
+import { Marker } from "../buffer/Marker";
+import { defineGetter } from "../Host";
+import { jsVoidEvent } from "./JsApi";
+
+Map<Marker, MarkerApi> markerViews = new Map();
+
+export class MarkerApi {
+  Marker _marker;
+  init(Marker marker) {
+    this._marker = marker;
+  }
+  void dispose() {
+    this._marker.dispose();
+  }
+}
+export constructor MarkerApi;
+
+export MarkerApi markerApi(Marker marker) {
+  MarkerApi? view = markerViews.get(marker);
+  if (view != null) {
+    return view;
+  }
+  MarkerApi created = new MarkerApi(marker);
+  if (!marker.isDisposed) {
+    markerViews.set(marker, created);
+    marker.onDispose(() => {
+      markerViews.delete(marker);
+    });
+  }
+  return created;
+}
+
+JsValue markerProto = JS.get(MarkerApi, "prototype");
+defineGetter(markerProto, "id", JS.method0((JsValue self) => {
+  MarkerApi v = JS.assume(self);
+  return v._marker.id() as JsValue;
+}));
+defineGetter(markerProto, "line", JS.method0((JsValue self) => {
+  MarkerApi v = JS.assume(self);
+  return v._marker.line as JsValue;
+}));
+defineGetter(markerProto, "isDisposed", JS.method0((JsValue self) => {
+  MarkerApi v = JS.assume(self);
+  return v._marker.isDisposed as JsValue;
+}));
+defineGetter(markerProto, "onDispose", JS.method0((JsValue self) => {
+  MarkerApi v = JS.assume(self);
+  return jsVoidEvent(v._marker.onDispose);
+}));

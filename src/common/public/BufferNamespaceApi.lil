@@ -1,0 +1,58 @@
+// Port of src/common/public/BufferNamespaceApi.ts: the public IBufferNamespace, a published class
+// with `active`, `normal`, `alternate`, `onBufferChange` getters on its prototype.
+import { BufferApiView } from "./BufferApiView";
+import { CoreTerminal } from "../CoreTerminal";
+import { Disposable, IDisposable } from "../Lifecycle";
+import { Emitter } from "../Event";
+import { BufferActivateEvent } from "../buffer/BufferSet";
+import { defineGetter, newError } from "../Host";
+import { jsEvent } from "./JsApi";
+
+export class BufferNamespaceApi extends Disposable {
+  BufferApiView _normal;
+  BufferApiView _alternate;
+  Emitter<BufferApiView> _onBufferChange;
+  func(func(BufferApiView)->void)->IDisposable _onBufferChangeEvent; // not `onBufferChange`: published fields keep their names and would shadow the prototype getter
+  CoreTerminal _core;
+
+  init(CoreTerminal core) {
+    super();
+    this._core = core;
+    this._onBufferChange = new Emitter();
+    this._register(this._onBufferChange);
+    this._onBufferChangeEvent = this._onBufferChange.event;
+    this._normal = new BufferApiView(this._core.buffers().normal(), "normal");
+    this._alternate = new BufferApiView(this._core.buffers().alt(), "alternate");
+    this._register(this._core.buffers().onBufferActivate((BufferActivateEvent _e) => this._onBufferChange.fire(this._active())));
+  }
+  BufferApiView _active() {
+    if (this._core.buffers().active() == this._core.buffers().normal()) { return this._getNormal(); }
+    if (this._core.buffers().active() == this._core.buffers().alt()) { return this._getAlternate(); }
+    throw newError("Active buffer is neither normal nor alternate");
+  }
+  BufferApiView _getNormal() {
+    return this._normal.setBuffer(this._core.buffers().normal());
+  }
+  BufferApiView _getAlternate() {
+    return this._alternate.setBuffer(this._core.buffers().alt());
+  }
+}
+export constructor BufferNamespaceApi;
+
+JsValue namespaceProto = JS.get(BufferNamespaceApi, "prototype");
+defineGetter(namespaceProto, "active", JS.method0((JsValue self) => {
+  BufferNamespaceApi v = JS.assume(self);
+  return v._active() as JsValue;
+}));
+defineGetter(namespaceProto, "normal", JS.method0((JsValue self) => {
+  BufferNamespaceApi v = JS.assume(self);
+  return v._getNormal() as JsValue;
+}));
+defineGetter(namespaceProto, "alternate", JS.method0((JsValue self) => {
+  BufferNamespaceApi v = JS.assume(self);
+  return v._getAlternate() as JsValue;
+}));
+defineGetter(namespaceProto, "onBufferChange", JS.method0((JsValue self) => {
+  BufferNamespaceApi v = JS.assume(self);
+  return jsEvent(v._onBufferChangeEvent, (BufferApiView b) => b as JsValue);
+}));

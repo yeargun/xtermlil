@@ -75,7 +75,17 @@ class _Ev {
   bool ctrlKey;
   bool metaKey;
 
-  init(JsValue ev) {
+  init() {
+    this.key = "";
+    this.code = "";
+    this.shiftKey = false;
+    this.altKey = false;
+    this.ctrlKey = false;
+    this.metaKey = false;
+  }
+
+  // Refill from a DOM event (one _Ev per KittyKeyboard, no per-event allocation).
+  void read(JsValue ev) {
     this.key = _str(ev["key"]);
     this.code = _str(ev["code"]);
     this.shiftKey = ev["shiftKey"].truthy();
@@ -110,6 +120,7 @@ export class KittyKeyboard {
   Map<string, string> _csiLetterKeys = new Map();
   // Function keys F1-F4 use SS3 encoding without modifiers.
   Map<string, string> _ss3FunctionKeys = new Map();
+  _Ev _ev = new _Ev();
 
   init() {
     Map<string, int> f = this._functionalKeyCodes;
@@ -385,7 +396,8 @@ export class KittyKeyboard {
   // `macOptionAsAlt`: when true, macOS Option-composed ev.key values are unwound via ev.code.
   KeyboardResult evaluate(JsValue event, int flags, int eventType = 1, bool macOptionAsAlt = false) {
     KeyboardResult result = new KeyboardResult();
-    _Ev ev = new _Ev(event);
+    _Ev ev = this._ev;
+    ev.read(event);
 
     int modifiers = this._encodeModifiers(ev);
     bool isMod = this._isModifierKey(ev);

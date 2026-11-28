@@ -1,0 +1,3021 @@
+// Port of src/common/InputHandler.ts.
+//
+// Differences forced by LilScript, behaviour kept:
+// - Services are concrete classes passed to the constructor (no DI); `parser` defaults to a new
+//   EscapeSequenceParser.
+// - `parse` returns `JsValue`: `undefined` when the chunk was fully processed, or the native JS
+//   Promise (resolving to a boolean) of the async handler that paused parsing, as WriteBuffer's
+//   action expects. The parser's `Task<bool>` is a native Promise on the JS target.
+// - IColorEvent is `IColorRequest[]`; onRequestRefreshRows fires `IRefreshRowsEvent?` (null =
+//   upstream `undefined`, refresh everything).
+// - Option objects (`windowOptions`, `quirks`, `vtExtensions`) stay JsValue; option writes go
+//   through `OptionsService.setOption` (upstream `options.x = v`).
+import { Disposable, IDisposable } from "./Lifecycle";
+import { Emitter, VoidEmitter } from "./Event";
+import { C0, C1 } from "./data/EscapeSequences";
+import { CHARSETS, DEFAULT_CHARSET, CHARSET_FLAGS } from "./data/Charsets";
+import { EscapeSequenceParser } from "./parser/EscapeSequenceParser";
+import { StringToUtf32, Utf8ToUtf32, stringFromCodePoint } from "./input/TextDecoder";
+import { BufferLine, DEFAULT_ATTR_DATA } from "./buffer/BufferLine";
+import { IFunctionIdentifier, IParsingState } from "./parser/Types";
+import { Params } from "./parser/Params";
+import { NULL_CELL_CODE, NULL_CELL_WIDTH, Attributes, FgFlags, BgFlags, Content, UnderlineStyle } from "./buffer/Constants";
+import { CellData } from "./buffer/CellData";
+import { AttributeData, fromColorRGB } from "./buffer/AttributeData";
+import { Buffer } from "./buffer/Buffer";
+import { BufferActivateEvent } from "./buffer/BufferSet";
+import { BufferService } from "./services/BufferService";
+import { CharsetService } from "./services/CharsetService";
+import { CoreService, IKittyKeyboardState, IDecPrivateModes } from "./services/CoreService";
+import { LogService, LogLevelEnum } from "./services/LogService";
+import { OptionsService, TerminalOptions } from "./services/OptionsService";
+import { OscLinkService, IOscLinkData } from "./services/OscLinkService";
+import { MouseStateService } from "./services/MouseStateService";
+import { UnicodeService, UnicodeService_extractWidth, UnicodeService_extractShouldJoin } from "./services/UnicodeService";
+import { OscHandler } from "./parser/OscParser";
+import { DcsHandler } from "./parser/DcsParser";
+import { ApcHandler } from "./parser/ApcParser";
+import { parseColor } from "./input/XParseColor";
+import { timeout, cancelTimeout, consoleWarn, charFromCode, imin, imax } from "./Host";
+
+// upstream src/common/Version.ts
+export const string XTERM_VERSION = "6.0.0";
+
+// upstream src/common/Types.ts: ColorRequestType, SpecialColorIndex, IColorEvent
+export shape ColorRequestTypeT {
+  data int REPORT;
+  data int SET;
+  data int RESTORE;
+}
+export const ColorRequestTypeT ColorRequestType = ColorRequestTypeT{ REPORT: 0, SET: 1, RESTORE: 2 };
+
+export shape SpecialColorIndexT {
+  data int FOREGROUND;
+  data int BACKGROUND;
+  data int CURSOR;
+}
+export const SpecialColorIndexT SpecialColorIndex = SpecialColorIndexT{ FOREGROUND: 256, BACKGROUND: 257, CURSOR: 258 };
+
+/** One entry of an IColorEvent: REPORT/SET carry an index, SET a color, RESTORE may omit index. */
+export class IColorRequest {
+  int type;
+  int? index;
+  int[]? color;
+  init(int type, int? index = null, int[]? color = null) {
+    this.type = type;
+    this.index = index;
+    this.color = color;
+  }
+}
+
+/** Payload of onRequestRefreshRows (upstream `{ start, end }`). */
+export class IRefreshRowsEvent {
+  int start;
+  int end;
+  init(int start, int end) {
+    this.start = start;
+    this.end = end;
+  }
+}
+
+export shape WindowsOptionsReportTypeT {
+  data int GET_WIN_SIZE_PIXELS;
+  data int GET_CELL_SIZE_PIXELS;
+}
+export const WindowsOptionsReportTypeT WindowsOptionsReportType = WindowsOptionsReportTypeT{
+  GET_WIN_SIZE_PIXELS: 0,
+  GET_CELL_SIZE_PIXELS: 1
+};
+
+const int MAX_PARSEBUFFER_LENGTH = 131072;
+const int STACK_LIMIT = 10;
+const int SLOW_ASYNC_LIMIT = 5000;
+
+/** upstream GLEVEL map: designator intermediate -> G level. */
+int _glevel(string c) {
+  return match (c) {
+    "(" => 0,
+    ")" => 1,
+    "*" => 2,
+    "+" => 3,
+    "-" => 1,
+    "." => 2,
+    _ => 0
+  };
+}
+
+bool _opt(JsValue opts, string key) {
+  if (opts == null || opts == undefined) {
+    return false;
+  }
+  return opts[key].truthy();
+}
+
+/** `opts?.key ?? true` */
+bool _optDefaultTrue(JsValue opts, string key) {
+  if (opts == null || opts == undefined) {
+    return true;
+  }
+  JsValue v = opts[key];
+  if (v == null || v == undefined) {
+    return true;
+  }
+  return v.truthy();
+}
+
+/**
+ * Map params to window options.
+ */
+bool paramToWindowOption(int n, JsValue opts) {
+  if (n > 24) {
+    return _opt(opts, "setWinLines");
+  }
+  string key = match (n) {
+    1 => "restoreWin",
+    2 => "minimizeWin",
+    3 => "setWinPosition",
+    4 => "setWinSizePixels",
+    5 => "raiseWin",
+    6 => "lowerWin",
+    7 => "refreshWin",
+    8 => "setWinSizeChars",
+    9 => "maximizeWin",
+    10 => "fullscreenWin",
+    11 => "getWinState",
+    13 => "getWinPosition",
+    14 => "getWinSizePixels",
+    15 => "getScreenSizePixels",
+    16 => "getCellSizePixels",
+    18 => "getWinSizeChars",
+    19 => "getScreenSizeChars",
+    20 => "getIconTitle",
+    21 => "getWinTitle",
+    22 => "pushTitle",
+    23 => "popTitle",
+    24 => "setWinLines",
+    _ => ""
+  };
+  if (key == "") {
+    return false;
+  }
+  return _opt(opts, key);
+}
+
+/** `/^\d+$/.test(s)` */
+bool _isDigits(string s) {
+  if (s.length == 0) {
+    return false;
+  }
+  for (int i = 0; i < s.length; i++) {
+    int c = s.charCodeAt(i) | 0;
+    if (c < 48 || c > 57) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** parseInt of a digit string; saturates above 1e6 (only compared against color index ranges). */
+int _parseDigits(string s) {
+  int v = 0;
+  for (int i = 0; i < s.length; i++) {
+    if (v < 1000000) {
+      v = v * 10 + ((s.charCodeAt(i) | 0) - 48);
+    }
+  }
+  return v;
+}
+
+/** upstream IParseStack */
+export class IParseStack {
+  bool paused = false;
+  int cursorStartX = 0;
+  int cursorStartY = 0;
+  int decodedLength = 0;
+  int position = 0;
+}
+
+class SlowAsyncState {
+  bool fired = false;
+  JsValue handle = undefined;
+}
+
+/**
+ * The terminal's standard implementation of IInputHandler, this handles all
+ * input from the Parser.
+ */
+export class InputHandler extends Disposable {
+  Uint32Array _parseBuffer = new Uint32Array(4096);
+  StringToUtf32 _stringDecoder = new StringToUtf32();
+  Utf8ToUtf32 _utf8Decoder = new Utf8ToUtf32();
+  string _windowTitle = "";
+  string _iconName = "";
+  DirtyRowTracker _dirtyRowTracker;
+  string[] _windowTitleStack = [];
+  string[] _iconNameStack = [];
+
+  AttributeData _curAttrData = DEFAULT_ATTR_DATA.clone();
+  AttributeData _eraseAttrDataInternal = DEFAULT_ATTR_DATA.clone();
+
+  Buffer _activeBuffer;
+
+  BufferService _bufferService;
+  CharsetService _charsetService;
+  CoreService _coreService;
+  LogService _logService;
+  OptionsService _optionsService;
+  OscLinkService _oscLinkService;
+  MouseStateService _mouseStateService;
+  UnicodeService _unicodeService;
+  EscapeSequenceParser _parser;
+
+  VoidEmitter _onRequestBell;
+  func(func()->void)->IDisposable onRequestBell;
+  Emitter<IRefreshRowsEvent?> _onRequestRefreshRows;
+  func(func(IRefreshRowsEvent?)->void)->IDisposable onRequestRefreshRows;
+  VoidEmitter _onRequestReset;
+  func(func()->void)->IDisposable onRequestReset;
+  VoidEmitter _onRequestSendFocus;
+  func(func()->void)->IDisposable onRequestSendFocus;
+  VoidEmitter _onRequestSyncScrollBar;
+  func(func()->void)->IDisposable onRequestSyncScrollBar;
+  Emitter<int> _onRequestWindowsOptionsReport;
+  func(func(int)->void)->IDisposable onRequestWindowsOptionsReport;
+  Emitter<string> _onA11yChar;
+  func(func(string)->void)->IDisposable onA11yChar;
+  Emitter<int> _onA11yTab;
+  func(func(int)->void)->IDisposable onA11yTab;
+  VoidEmitter _onCursorMove;
+  func(func()->void)->IDisposable onCursorMove;
+  VoidEmitter _onLineFeed;
+  func(func()->void)->IDisposable onLineFeed;
+  Emitter<int> _onScroll;
+  func(func(int)->void)->IDisposable onScroll;
+  Emitter<string> _onTitleChange;
+  func(func(string)->void)->IDisposable onTitleChange;
+  Emitter<IColorRequest[]> _onColor;
+  func(func(IColorRequest[])->void)->IDisposable onColor;
+  VoidEmitter _onRequestColorSchemeQuery;
+  func(func()->void)->IDisposable onRequestColorSchemeQuery;
+
+  IParseStack _parseStack = new IParseStack();
+
+  int[] _specialColors = [256, 257, 258];
+
+  init(
+    BufferService bufferService,
+    CharsetService charsetService,
+    CoreService coreService,
+    LogService logService,
+    OptionsService optionsService,
+    OscLinkService oscLinkService,
+    MouseStateService mouseStateService,
+    UnicodeService unicodeService,
+    EscapeSequenceParser? parser = null
+  ) {
+    super();
+    this._bufferService = bufferService;
+    this._charsetService = charsetService;
+    this._coreService = coreService;
+    this._logService = logService;
+    this._optionsService = optionsService;
+    this._oscLinkService = oscLinkService;
+    this._mouseStateService = mouseStateService;
+    this._unicodeService = unicodeService;
+    EscapeSequenceParser p = if (parser != null) { parser } else { new EscapeSequenceParser() };
+    this._parser = p;
+
+    this._onRequestBell = new VoidEmitter();
+    this._register(this._onRequestBell);
+    this.onRequestBell = this._onRequestBell.event;
+    this._onRequestRefreshRows = new Emitter();
+    this._register(this._onRequestRefreshRows);
+    this.onRequestRefreshRows = this._onRequestRefreshRows.event;
+    this._onRequestReset = new VoidEmitter();
+    this._register(this._onRequestReset);
+    this.onRequestReset = this._onRequestReset.event;
+    this._onRequestSendFocus = new VoidEmitter();
+    this._register(this._onRequestSendFocus);
+    this.onRequestSendFocus = this._onRequestSendFocus.event;
+    this._onRequestSyncScrollBar = new VoidEmitter();
+    this._register(this._onRequestSyncScrollBar);
+    this.onRequestSyncScrollBar = this._onRequestSyncScrollBar.event;
+    this._onRequestWindowsOptionsReport = new Emitter();
+    this._register(this._onRequestWindowsOptionsReport);
+    this.onRequestWindowsOptionsReport = this._onRequestWindowsOptionsReport.event;
+    this._onA11yChar = new Emitter();
+    this._register(this._onA11yChar);
+    this.onA11yChar = this._onA11yChar.event;
+    this._onA11yTab = new Emitter();
+    this._register(this._onA11yTab);
+    this.onA11yTab = this._onA11yTab.event;
+    this._onCursorMove = new VoidEmitter();
+    this._register(this._onCursorMove);
+    this.onCursorMove = this._onCursorMove.event;
+    this._onLineFeed = new VoidEmitter();
+    this._register(this._onLineFeed);
+    this.onLineFeed = this._onLineFeed.event;
+    this._onScroll = new Emitter();
+    this._register(this._onScroll);
+    this.onScroll = this._onScroll.event;
+    this._onTitleChange = new Emitter();
+    this._register(this._onTitleChange);
+    this.onTitleChange = this._onTitleChange.event;
+    this._onColor = new Emitter();
+    this._register(this._onColor);
+    this.onColor = this._onColor.event;
+    this._onRequestColorSchemeQuery = new VoidEmitter();
+    this._register(this._onRequestColorSchemeQuery);
+    this.onRequestColorSchemeQuery = this._onRequestColorSchemeQuery.event;
+
+    this._register(p);
+    this._dirtyRowTracker = new DirtyRowTracker(bufferService);
+
+    // Track properties used in performance critical code manually to avoid using slow getters
+    this._activeBuffer = bufferService.buffer();
+    this._register(bufferService.buffers.onBufferActivate((BufferActivateEvent e) => {
+      this._activeBuffer = e.activeBuffer;
+    }));
+
+    /**
+     * custom fallback handlers
+     */
+    p.setCsiHandlerFallback((int ident, Params params) => {
+      this._logService.debug("Unknown CSI code: ", object { identifier: p.identToString(ident), params: params.toArray() });
+    });
+    p.setEscHandlerFallback((int ident) => {
+      this._logService.debug("Unknown ESC code: ", object { identifier: p.identToString(ident) });
+    });
+    p.setExecuteHandlerFallback((int code) => {
+      this._logService.debug("Unknown EXECUTE code: ", object { code: code });
+    });
+    p.setOscHandlerFallback((int identifier, string action, string|bool|null data) => {
+      this._logService.debug("Unknown OSC code: ", object { identifier: identifier, action: action, data: _payloadToJs(data) });
+    });
+    p.setDcsHandlerFallback((int ident, string action, Params|string|bool|null payload) => {
+      JsValue pl = undefined;
+      if (payload == null) {
+        pl = null;
+      } else if (payload is string) {
+        pl = payload as JsValue;
+      } else if (payload is bool) {
+        pl = payload as JsValue;
+      } else {
+        pl = if (action == "HOOK") { payload.toArray() } else { payload as JsValue };
+      }
+      this._logService.debug("Unknown DCS code: ", object { identifier: p.identToString(ident), action: action, payload: pl });
+    });
+    p.setApcHandlerFallback((int ident, string action, string|bool|null payload) => {
+      this._logService.debug("Unknown APC code: ", object { identifier: p.identToString(ident), action: action, payload: _payloadToJs(payload) });
+    });
+
+    /**
+     * print handler
+     */
+    p.setPrintHandler((Uint32Array data, int start, int end) => this.print(data, start, end));
+
+    /**
+     * CSI handler
+     */
+    p.registerCsiHandler(new IFunctionIdentifier("@"), (Params params) => this.insertChars(params));
+    p.registerCsiHandler(new IFunctionIdentifier("@", null, " "), (Params params) => this.scrollLeft(params));
+    p.registerCsiHandler(new IFunctionIdentifier("A"), (Params params) => this.cursorUp(params));
+    p.registerCsiHandler(new IFunctionIdentifier("A", null, " "), (Params params) => this.scrollRight(params));
+    p.registerCsiHandler(new IFunctionIdentifier("B"), (Params params) => this.cursorDown(params));
+    p.registerCsiHandler(new IFunctionIdentifier("C"), (Params params) => this.cursorForward(params));
+    p.registerCsiHandler(new IFunctionIdentifier("D"), (Params params) => this.cursorBackward(params));
+    p.registerCsiHandler(new IFunctionIdentifier("E"), (Params params) => this.cursorNextLine(params));
+    p.registerCsiHandler(new IFunctionIdentifier("F"), (Params params) => this.cursorPrecedingLine(params));
+    p.registerCsiHandler(new IFunctionIdentifier("G"), (Params params) => this.cursorCharAbsolute(params));
+    p.registerCsiHandler(new IFunctionIdentifier("H"), (Params params) => this.cursorPosition(params));
+    p.registerCsiHandler(new IFunctionIdentifier("I"), (Params params) => this.cursorForwardTab(params));
+    p.registerCsiHandler(new IFunctionIdentifier("J"), (Params params) => this.eraseInDisplay(params, false));
+    p.registerCsiHandler(new IFunctionIdentifier("J", "?"), (Params params) => this.eraseInDisplay(params, true));
+    p.registerCsiHandler(new IFunctionIdentifier("K"), (Params params) => this.eraseInLine(params, false));
+    p.registerCsiHandler(new IFunctionIdentifier("K", "?"), (Params params) => this.eraseInLine(params, true));
+    p.registerCsiHandler(new IFunctionIdentifier("L"), (Params params) => this.insertLines(params));
+    p.registerCsiHandler(new IFunctionIdentifier("M"), (Params params) => this.deleteLines(params));
+    p.registerCsiHandler(new IFunctionIdentifier("P"), (Params params) => this.deleteChars(params));
+    p.registerCsiHandler(new IFunctionIdentifier("S"), (Params params) => this.scrollUp(params));
+    p.registerCsiHandler(new IFunctionIdentifier("T"), (Params params) => this.scrollDown(params));
+    p.registerCsiHandler(new IFunctionIdentifier("X"), (Params params) => this.eraseChars(params));
+    p.registerCsiHandler(new IFunctionIdentifier("Z"), (Params params) => this.cursorBackwardTab(params));
+    p.registerCsiHandler(new IFunctionIdentifier("^"), (Params params) => this.scrollDown(params));
+    p.registerCsiHandler(new IFunctionIdentifier("`"), (Params params) => this.charPosAbsolute(params));
+    p.registerCsiHandler(new IFunctionIdentifier("a"), (Params params) => this.hPositionRelative(params));
+    p.registerCsiHandler(new IFunctionIdentifier("b"), (Params params) => this.repeatPrecedingCharacter(params));
+    p.registerCsiHandler(new IFunctionIdentifier("c"), (Params params) => this.sendDeviceAttributesPrimary(params));
+    p.registerCsiHandler(new IFunctionIdentifier("c", ">"), (Params params) => this.sendDeviceAttributesSecondary(params));
+    p.registerCsiHandler(new IFunctionIdentifier("d"), (Params params) => this.linePosAbsolute(params));
+    p.registerCsiHandler(new IFunctionIdentifier("e"), (Params params) => this.vPositionRelative(params));
+    p.registerCsiHandler(new IFunctionIdentifier("f"), (Params params) => this.hVPosition(params));
+    p.registerCsiHandler(new IFunctionIdentifier("g"), (Params params) => this.tabClear(params));
+    p.registerCsiHandler(new IFunctionIdentifier("h"), (Params params) => this.setMode(params));
+    p.registerCsiHandler(new IFunctionIdentifier("h", "?"), (Params params) => this.setModePrivate(params));
+    p.registerCsiHandler(new IFunctionIdentifier("l"), (Params params) => this.resetMode(params));
+    p.registerCsiHandler(new IFunctionIdentifier("l", "?"), (Params params) => this.resetModePrivate(params));
+    p.registerCsiHandler(new IFunctionIdentifier("m"), (Params params) => this.charAttributes(params));
+    p.registerCsiHandler(new IFunctionIdentifier("n"), (Params params) => this.deviceStatus(params));
+    p.registerCsiHandler(new IFunctionIdentifier("n", "?"), (Params params) => this.deviceStatusPrivate(params));
+    p.registerCsiHandler(new IFunctionIdentifier("p", null, "!"), (Params params) => this.softReset(params));
+    p.registerCsiHandler(new IFunctionIdentifier("q", ">"), (Params params) => this.sendXtVersion(params));
+    p.registerCsiHandler(new IFunctionIdentifier("q", null, " "), (Params params) => this.setCursorStyle(params));
+    p.registerCsiHandler(new IFunctionIdentifier("r"), (Params params) => this.setScrollRegion(params));
+    p.registerCsiHandler(new IFunctionIdentifier("s"), (Params params) => this.saveCursor(params));
+    p.registerCsiHandler(new IFunctionIdentifier("t"), (Params params) => this.windowOptions(params));
+    p.registerCsiHandler(new IFunctionIdentifier("u"), (Params params) => this.restoreCursor(params));
+    p.registerCsiHandler(new IFunctionIdentifier("}", null, "'"), (Params params) => this.insertColumns(params));
+    p.registerCsiHandler(new IFunctionIdentifier("~", null, "'"), (Params params) => this.deleteColumns(params));
+    p.registerCsiHandler(new IFunctionIdentifier("q", null, "\""), (Params params) => this.selectProtected(params));
+    p.registerCsiHandler(new IFunctionIdentifier("p", null, "$"), (Params params) => this.requestMode(params, true));
+    p.registerCsiHandler(new IFunctionIdentifier("p", "?", "$"), (Params params) => this.requestMode(params, false));
+    p.registerCsiHandler(new IFunctionIdentifier("u", "="), (Params params) => this.kittyKeyboardSet(params));
+    p.registerCsiHandler(new IFunctionIdentifier("u", "?"), (Params params) => this.kittyKeyboardQuery(params));
+    p.registerCsiHandler(new IFunctionIdentifier("u", ">"), (Params params) => this.kittyKeyboardPush(params));
+    p.registerCsiHandler(new IFunctionIdentifier("u", "<"), (Params params) => this.kittyKeyboardPop(params));
+
+    /**
+     * execute handler
+     */
+    p.setExecuteHandler(C0.BEL, () => this.bell());
+    p.setExecuteHandler(C0.LF, () => this.lineFeed());
+    p.setExecuteHandler(C0.VT, () => this.lineFeed());
+    p.setExecuteHandler(C0.FF, () => this.lineFeed());
+    p.setExecuteHandler(C0.CR, () => this.carriageReturn());
+    p.setExecuteHandler(C0.BS, () => this.backspace());
+    p.setExecuteHandler(C0.HT, () => this.tab());
+    p.setExecuteHandler(C0.SO, () => this.shiftOut());
+    p.setExecuteHandler(C0.SI, () => this.shiftIn());
+    // FIXME:   What do to with missing? Old code just added those to print.
+
+    p.setExecuteHandler(C1.IND, () => this.index());
+    p.setExecuteHandler(C1.NEL, () => this.nextLine());
+    p.setExecuteHandler(C1.HTS, () => this.tabSet());
+
+    /**
+     * OSC handler
+     */
+    //   0 - icon name + title
+    p.registerOscHandler(0, new OscHandler((string data) => {
+      this.setTitle(data);
+      this.setIconName(data);
+      return true;
+    }));
+    //   1 - icon name
+    p.registerOscHandler(1, new OscHandler((string data) => this.setIconName(data)));
+    //   2 - title
+    p.registerOscHandler(2, new OscHandler((string data) => this.setTitle(data)));
+    //   4 - Change Color Number
+    p.registerOscHandler(4, new OscHandler((string data) => this.setOrReportIndexedColor(data)));
+    //   8 - create hyperlink
+    p.registerOscHandler(8, new OscHandler((string data) => this.setHyperlink(data)));
+    //  10 - Change VT100 text foreground color to Pt.
+    p.registerOscHandler(10, new OscHandler((string data) => this.setOrReportFgColor(data)));
+    //  11 - Change VT100 text background color to Pt.
+    p.registerOscHandler(11, new OscHandler((string data) => this.setOrReportBgColor(data)));
+    //  12 - Change text cursor color to Pt.
+    p.registerOscHandler(12, new OscHandler((string data) => this.setOrReportCursorColor(data)));
+    // 104 ; c - Reset Color Number c.
+    p.registerOscHandler(104, new OscHandler((string data) => this.restoreIndexedColor(data)));
+    // 110 - Reset VT100 text foreground color.
+    p.registerOscHandler(110, new OscHandler((string data) => this.restoreFgColor(data)));
+    // 111 - Reset VT100 text background color.
+    p.registerOscHandler(111, new OscHandler((string data) => this.restoreBgColor(data)));
+    // 112 - Reset text cursor color.
+    p.registerOscHandler(112, new OscHandler((string data) => this.restoreCursorColor(data)));
+
+    /**
+     * ESC handlers
+     */
+    p.registerEscHandler(new IFunctionIdentifier("7"), () => this.saveCursor());
+    p.registerEscHandler(new IFunctionIdentifier("8"), () => this.restoreCursor());
+    p.registerEscHandler(new IFunctionIdentifier("D"), () => this.index());
+    p.registerEscHandler(new IFunctionIdentifier("E"), () => this.nextLine());
+    p.registerEscHandler(new IFunctionIdentifier("H"), () => this.tabSet());
+    p.registerEscHandler(new IFunctionIdentifier("M"), () => this.reverseIndex());
+    p.registerEscHandler(new IFunctionIdentifier("="), () => this.keypadApplicationMode());
+    p.registerEscHandler(new IFunctionIdentifier(">"), () => this.keypadNumericMode());
+    p.registerEscHandler(new IFunctionIdentifier("c"), () => this.fullReset());
+    p.registerEscHandler(new IFunctionIdentifier("n"), () => this.setgLevel(2));
+    p.registerEscHandler(new IFunctionIdentifier("o"), () => this.setgLevel(3));
+    p.registerEscHandler(new IFunctionIdentifier("|"), () => this.setgLevel(3));
+    p.registerEscHandler(new IFunctionIdentifier("}"), () => this.setgLevel(2));
+    p.registerEscHandler(new IFunctionIdentifier("~"), () => this.setgLevel(1));
+    p.registerEscHandler(new IFunctionIdentifier("@", null, "%"), () => this.selectDefaultCharset());
+    p.registerEscHandler(new IFunctionIdentifier("G", null, "%"), () => this.selectDefaultCharset());
+    for (string flag of CHARSET_FLAGS) {
+      p.registerEscHandler(new IFunctionIdentifier(flag, null, "("), () => this.selectCharset("(" + flag));
+      p.registerEscHandler(new IFunctionIdentifier(flag, null, ")"), () => this.selectCharset(")" + flag));
+      p.registerEscHandler(new IFunctionIdentifier(flag, null, "*"), () => this.selectCharset("*" + flag));
+      p.registerEscHandler(new IFunctionIdentifier(flag, null, "+"), () => this.selectCharset("+" + flag));
+      p.registerEscHandler(new IFunctionIdentifier(flag, null, "-"), () => this.selectCharset("-" + flag));
+      p.registerEscHandler(new IFunctionIdentifier(flag, null, "."), () => this.selectCharset("." + flag));
+      p.registerEscHandler(new IFunctionIdentifier(flag, null, "/"), () => this.selectCharset("/" + flag)); // TODO: supported?
+    }
+    p.registerEscHandler(new IFunctionIdentifier("8", null, "#"), () => this.screenAlignmentPattern());
+
+    /**
+     * error handler
+     */
+    p.setErrorHandler((IParsingState state) => {
+      this._logService.error("Parsing error: ", state as JsValue);
+      return state;
+    });
+
+    /**
+     * DCS handler
+     */
+    p.registerDcsHandler(new IFunctionIdentifier("q", null, "$"), new DcsHandler((string data, Params params) => this.requestStatusString(data, params)));
+  }
+
+  AttributeData getAttrData() {
+    return this._curAttrData;
+  }
+
+  /**
+   * Async parse support.
+   */
+  void _preserveStack(int cursorStartX, int cursorStartY, int decodedLength, int position) {
+    this._parseStack.paused = true;
+    this._parseStack.cursorStartX = cursorStartX;
+    this._parseStack.cursorStartY = cursorStartY;
+    this._parseStack.decodedLength = decodedLength;
+    this._parseStack.position = position;
+  }
+
+  void _logSlowResolvingAsync(JsValue p) {
+    // log a limited warning about an async handler taking too long
+    if (this._logService.logLevel() <= LogLevelEnum.WARN) {
+      SlowAsyncState st = new SlowAsyncState();
+      st.handle = timeout(() => {
+        st.fired = true;
+        consoleWarn(("async parser handler taking longer than " + SLOW_ASYNC_LIMIT + " ms") as JsValue);
+      }, 5000.0);
+      p.then((JsValue v) => {
+        if (!st.fired) {
+          cancelTimeout(st.handle);
+        }
+      }, (JsValue err) => {
+        if (!st.fired) {
+          cancelTimeout(st.handle);
+          throw err;
+        }
+      });
+    }
+  }
+
+  int _getCurrentLinkId() {
+    return this._curAttrData.extended.getUrlId();
+  }
+
+  /**
+   * Parse call with async handler support.
+   *
+   * Returns `undefined` when the data was fully processed, or the Promise (resolving to a
+   * boolean) of an async handler that paused parsing. The caller (WriteBuffer) must call `parse`
+   * again with the same data and the resolved value as `promiseResult` to continue.
+   */
+  JsValue parse(string|Uint8Array data, bool? promiseResult = null) {
+    Task<bool>? result = null;
+    int cursorStartX = this._activeBuffer.x;
+    int cursorStartY = this._activeBuffer.y;
+    int start = 0;
+    bool wasPaused = this._parseStack.paused;
+    int dataLength = if (data is string) { data.length } else { data.length };
+
+    if (wasPaused) {
+      // assumption: _parseBuffer never mutates between async calls
+      result = this._parser.parse(this._parseBuffer, this._parseStack.decodedLength, promiseResult);
+      Task<bool>? r0 = result;
+      if (r0 != null) {
+        JsValue jp = r0 as JsValue;
+        this._logSlowResolvingAsync(jp);
+        return jp;
+      }
+      cursorStartX = this._parseStack.cursorStartX;
+      cursorStartY = this._parseStack.cursorStartY;
+      this._parseStack.paused = false;
+      if (dataLength > MAX_PARSEBUFFER_LENGTH) {
+        start = this._parseStack.position + MAX_PARSEBUFFER_LENGTH;
+      }
+    }
+
+    // Log debug data, the log level gate is to prevent extra work in this hot path
+    if (this._logService.logLevel() <= LogLevelEnum.DEBUG) {
+      string shown = "";
+      if (data is string) {
+        shown = data;
+      } else {
+        for (int k = 0; k < data.length; k++) {
+          shown = shown + charFromCode(data[k]);
+        }
+      }
+      this._logService.debug("parsing data  \"" + shown + "\"");
+    }
+    if (this._logService.logLevel() == LogLevelEnum.TRACE) {
+      JsValue codes = undefined;
+      if (data is string) {
+        int[] cs = [];
+        for (int k = 0; k < data.length; k++) {
+          cs.push(data.charCodeAt(k) | 0);
+        }
+        codes = cs as JsValue;
+      } else {
+        codes = data as JsValue;
+      }
+      this._logService.trace("parsing data (codes)", codes);
+    }
+
+    // resize input buffer if needed
+    if (this._parseBuffer.length < dataLength) {
+      if (this._parseBuffer.length < MAX_PARSEBUFFER_LENGTH) {
+        this._parseBuffer = new Uint32Array(imin(dataLength, MAX_PARSEBUFFER_LENGTH));
+      }
+    }
+
+    // Clear the dirty row service so we know which lines changed as a result of parsing
+    // Important: do not clear between async calls, otherwise we lost pending update information.
+    if (!wasPaused) {
+      this._dirtyRowTracker.clearRange();
+    }
+
+    // process big data in smaller chunks
+    if (dataLength > MAX_PARSEBUFFER_LENGTH) {
+      for (int i = start; i < dataLength; i += MAX_PARSEBUFFER_LENGTH) {
+        int end = if (i + MAX_PARSEBUFFER_LENGTH < dataLength) { i + MAX_PARSEBUFFER_LENGTH } else { dataLength };
+        int len = 0;
+        if (data is string) {
+          len = this._stringDecoder.decode(data.slice(i, end), this._parseBuffer);
+        } else {
+          len = this._utf8Decoder.decode(data.subarray(i, end), this._parseBuffer);
+        }
+        Task<bool>? r1 = this._parser.parse(this._parseBuffer, len);
+        if (r1 != null) {
+          this._preserveStack(cursorStartX, cursorStartY, len, i);
+          JsValue jp = r1 as JsValue;
+          this._logSlowResolvingAsync(jp);
+          return jp;
+        }
+      }
+    } else {
+      if (!wasPaused) {
+        int len = 0;
+        if (data is string) {
+          len = this._stringDecoder.decode(data, this._parseBuffer);
+        } else {
+          len = this._utf8Decoder.decode(data, this._parseBuffer);
+        }
+        Task<bool>? r2 = this._parser.parse(this._parseBuffer, len);
+        if (r2 != null) {
+          this._preserveStack(cursorStartX, cursorStartY, len, 0);
+          JsValue jp = r2 as JsValue;
+          this._logSlowResolvingAsync(jp);
+          return jp;
+        }
+      }
+    }
+
+    if (this._activeBuffer.x != cursorStartX || this._activeBuffer.y != cursorStartY) {
+      this._onCursorMove.fire();
+    }
+
+    // Refresh any dirty rows accumulated as part of parsing, fire only for rows within the
+    // _viewport_ which is relative to ydisp, not relative to ybase.
+    Buffer b = this._bufferService.buffer();
+    int viewportEnd = this._dirtyRowTracker.end + (b.ybase - b.ydisp);
+    int viewportStart = this._dirtyRowTracker.start + (b.ybase - b.ydisp);
+    if (viewportStart < this._bufferService.rows) {
+      this._onRequestRefreshRows.fire(new IRefreshRowsEvent(
+        imin(viewportStart, this._bufferService.rows - 1),
+        imin(viewportEnd, this._bufferService.rows - 1)
+      ));
+    }
+    return undefined;
+  }
+
+  void print(Uint32Array data, int start, int end) {
+    int code = 0;
+    int chWidth = 0;
+    Int32Array? charset = this._charsetService.charset;
+    bool screenReaderMode = this._optionsService.rawOptions.screenReaderMode;
+    int cols = this._bufferService.cols;
+    bool wraparoundMode = this._coreService.decPrivateModes.wraparound;
+    bool insertMode = this._coreService.modes.insertMode;
+    AttributeData curAttr = this._curAttrData;
+    BufferLine? row0 = this._activeBuffer.lines.get(this._activeBuffer.ybase + this._activeBuffer.y);
+    if (row0 == null) {
+      return;
+    }
+    BufferLine bufferRow = row0;
+
+    this._dirtyRowTracker.markDirty(this._activeBuffer.y);
+
+    // handle wide chars: reset start_cell-1 if we would overwrite the second cell of a wide char
+    if (this._activeBuffer.x != 0 && end - start > 0 && bufferRow.getWidth(this._activeBuffer.x - 1) == 2) {
+      bufferRow.setCellFromCodepoint(this._activeBuffer.x - 1, 0, 1, curAttr);
+    }
+
+    int precedingJoinState = this._parser.precedingJoinState;
+    for (int pos = start; pos < end; ++pos) {
+      code = data[pos];
+
+      // soft hyphen (SHY) is a zero-width control char that should not be printed
+      if (code == 0xAD) {
+        continue;
+      }
+
+      // charset replacement
+      // FIXME: The charset replacement is broken (see issue #1311).
+      if (code < 127 && charset != null) {
+        int mapped = charset[code];
+        if (mapped != 0) {
+          code = mapped;
+        }
+      }
+
+      int currentInfo = this._unicodeService.charProperties(code, precedingJoinState);
+      chWidth = UnicodeService_extractWidth(currentInfo);
+      bool shouldJoin = UnicodeService_extractShouldJoin(currentInfo);
+      int oldWidth = if (shouldJoin) { UnicodeService_extractWidth(precedingJoinState) } else { 0 };
+      precedingJoinState = currentInfo;
+
+      if (screenReaderMode) {
+        this._onA11yChar.fire(stringFromCodePoint(code));
+      }
+      int linkId = this._getCurrentLinkId();
+      if (linkId != 0) {
+        this._oscLinkService.addLineToLink(linkId, this._activeBuffer.ybase + this._activeBuffer.y);
+      }
+
+      // goto next line if ch would overflow
+      // NOTE: To avoid costly width checks here,
+      // the terminal does not allow a cols < 2.
+      if (this._activeBuffer.x + chWidth - oldWidth > cols) {
+        // autowrap - DECAWM
+        // automatically wraps to the beginning of the next line
+        if (wraparoundMode) {
+          BufferLine oldRow = bufferRow;
+          int oldCol = this._activeBuffer.x - oldWidth;
+          this._activeBuffer.x = oldWidth;
+          this._activeBuffer.y++;
+          if (this._activeBuffer.y == this._activeBuffer.scrollBottom + 1) {
+            this._activeBuffer.y--;
+            this._bufferService.scroll(this._eraseAttrData(), true);
+          } else {
+            if (this._activeBuffer.y >= this._bufferService.rows) {
+              this._activeBuffer.y = this._bufferService.rows - 1;
+            }
+            // The line already exists (eg. the initial viewport), mark it as a
+            // wrapped line
+            this._activeBuffer.setWrapped(this._activeBuffer.ybase + this._activeBuffer.y, true);
+          }
+          // row changed, get it again
+          BufferLine? row1 = this._activeBuffer.lines.get(this._activeBuffer.ybase + this._activeBuffer.y);
+          if (row1 == null) {
+            return;
+          }
+          bufferRow = row1;
+          if (oldWidth > 0) {
+            // Combining character widens 1 column to 2.
+            // Move old character to next line.
+            bufferRow.copyCellsFrom(oldRow, oldCol, 0, oldWidth, false);
+          }
+          // clear left over cells to the right
+          while (oldCol < cols) {
+            oldRow.setCellFromCodepoint(oldCol++, 0, 1, curAttr);
+          }
+        } else {
+          this._activeBuffer.x = cols - 1;
+          if (chWidth == 2) {
+            // FIXME: check for xterm behavior
+            // What to do here? We got a wide char that does not fit into last cell
+            continue;
+          }
+        }
+      }
+
+      // insert combining char at last cursor position
+      // this._activeBuffer.x should never be 0 for a combining char
+      // since they always follow a cell consuming char
+      // therefore we can test for this._activeBuffer.x to avoid overflow left
+      if (shouldJoin && this._activeBuffer.x != 0) {
+        int offset = if (bufferRow.getWidth(this._activeBuffer.x - 1) != 0) { 1 } else { 2 };
+        // if empty cell after fullwidth, need to go 2 cells back
+        // it is save to step 2 cells back here
+        // since an empty cell is only set by fullwidth chars
+        bufferRow.addCodepointToCell(this._activeBuffer.x - offset, code, chWidth);
+        for (int delta = chWidth - oldWidth; --delta >= 0;) {
+          bufferRow.setCellFromCodepoint(this._activeBuffer.x++, 0, 0, curAttr);
+        }
+        continue;
+      }
+
+      // insert mode: move characters to right
+      if (insertMode) {
+        // right shift cells according to the width
+        bufferRow.insertCells(this._activeBuffer.x, chWidth - oldWidth, this._activeBuffer.getNullCell(curAttr));
+        // test last cell - since the last cell has only room for
+        // a halfwidth char any fullwidth shifted there is lost
+        // and will be set to empty cell
+        if (bufferRow.getWidth(cols - 1) == 2) {
+          bufferRow.setCellFromCodepoint(cols - 1, NULL_CELL_CODE, NULL_CELL_WIDTH, curAttr);
+        }
+      }
+
+      // write current char to buffer and advance cursor
+      bufferRow.setCellFromCodepoint(this._activeBuffer.x++, code, chWidth, curAttr);
+
+      // fullwidth char - also set next cell to placeholder stub and advance cursor
+      // for graphemes bigger than fullwidth we can simply loop to zero
+      // we already made sure above, that this._activeBuffer.x + chWidth will not overflow right
+      if (chWidth > 0) {
+        while (--chWidth != 0) {
+          // other than a regular empty cell a cell following a wide char has no width
+          bufferRow.setCellFromCodepoint(this._activeBuffer.x++, 0, 0, curAttr);
+        }
+      }
+    }
+
+    this._parser.precedingJoinState = precedingJoinState;
+
+    // handle wide chars: reset cell to the right if it is second cell of a wide char
+    if (this._activeBuffer.x < cols && end - start > 0 && bufferRow.getWidth(this._activeBuffer.x) == 0 && bufferRow.hasContent(this._activeBuffer.x) == 0) {
+      bufferRow.setCellFromCodepoint(this._activeBuffer.x, 0, 1, curAttr);
+    }
+
+    this._dirtyRowTracker.markDirty(this._activeBuffer.y);
+  }
+
+  /**
+   * Forward registerCsiHandler from parser.
+   */
+  IDisposable registerCsiHandler(IFunctionIdentifier id, func(Params)->bool|Task<bool> callback) {
+    if (id.final == "t" && (id.prefix ?? "") == "" && (id.intermediates ?? "") == "") {
+      // security: always check whether window option is allowed
+      func(Params)->bool|Task<bool> wrapped = (Params params) => {
+        if (!paramToWindowOption(params.params[0], this._optionsService.rawOptions.windowOptions)) {
+          return true;
+        }
+        return callback(params);
+      };
+      return this._parser.registerCsiHandler(id, wrapped);
+    }
+    return this._parser.registerCsiHandler(id, callback);
+  }
+
+  /**
+   * Forward registerDcsHandler from parser.
+   */
+  IDisposable registerDcsHandler(IFunctionIdentifier id, func(string, Params)->bool|Task<bool> callback) {
+    return this._parser.registerDcsHandler(id, new DcsHandler(callback));
+  }
+
+  /**
+   * Forward registerEscHandler from parser.
+   */
+  IDisposable registerEscHandler(IFunctionIdentifier id, func()->bool|Task<bool> callback) {
+    return this._parser.registerEscHandler(id, callback);
+  }
+
+  /**
+   * Forward registerOscHandler from parser.
+   */
+  IDisposable registerOscHandler(int ident, func(string)->bool|Task<bool> callback) {
+    return this._parser.registerOscHandler(ident, new OscHandler(callback));
+  }
+
+  /**
+   * Forward registerApcHandler from parser.
+   */
+  IDisposable registerApcHandler(IFunctionIdentifier id, func(string)->bool|Task<bool> callback) {
+    return this._parser.registerApcHandler(id, new ApcHandler(callback));
+  }
+
+  /**
+   * BEL
+   */
+  bool bell() {
+    this._onRequestBell.fire();
+    return true;
+  }
+
+  /**
+   * LF / VT / FF
+   */
+  bool lineFeed() {
+    this._dirtyRowTracker.markDirty(this._activeBuffer.y);
+    if (this._optionsService.rawOptions.convertEol) {
+      this._activeBuffer.x = 0;
+    }
+    this._activeBuffer.y++;
+    if (this._activeBuffer.y == this._activeBuffer.scrollBottom + 1) {
+      this._activeBuffer.y--;
+      this._bufferService.scroll(this._eraseAttrData());
+    } else if (this._activeBuffer.y >= this._bufferService.rows) {
+      this._activeBuffer.y = this._bufferService.rows - 1;
+    } else {
+      // There was an explicit line feed (not just a carriage return), so clear the wrapped state of
+      // the line. This is particularly important on conpty/Windows where revisiting lines to
+      // reprint is common, especially on resize. Note that the windowsMode wrapped line heuristics
+      // can mess with this so windowsMode should be disabled, which is recommended on Windows build
+      // 21376 and above.
+      this._activeBuffer.setWrapped(this._activeBuffer.ybase + this._activeBuffer.y, false);
+    }
+    // If the end of the line is hit, prevent this action from wrapping around to the next line.
+    if (this._activeBuffer.x >= this._bufferService.cols) {
+      this._activeBuffer.x--;
+    }
+    this._dirtyRowTracker.markDirty(this._activeBuffer.y);
+
+    this._onLineFeed.fire();
+    return true;
+  }
+
+  /**
+   * CR
+   */
+  bool carriageReturn() {
+    this._activeBuffer.x = 0;
+    return true;
+  }
+
+  /**
+   * BS
+   */
+  bool backspace() {
+    // reverse wrap-around is disabled
+    if (!this._coreService.decPrivateModes.reverseWraparound) {
+      this._restrictCursor();
+      if (this._activeBuffer.x > 0) {
+        this._activeBuffer.x--;
+      }
+      return true;
+    }
+
+    // reverse wrap-around is enabled
+    // other than for normal operation mode, reverse wrap-around allows the cursor
+    // to be at x=cols to be able to address the last cell of a row by BS
+    this._restrictCursor(this._bufferService.cols);
+
+    if (this._activeBuffer.x > 0) {
+      this._activeBuffer.x--;
+    } else {
+      /**
+       * reverse wrap-around handling:
+       * Our implementation deviates from xterm on purpose. Details:
+       * - only previous soft NLs can be reversed (isWrapped=true)
+       * - only works within scrollborders (top/bottom, left/right not yet supported)
+       * - cannot peek into scrollbuffer
+       * - any cursor movement sequence keeps working as expected
+       */
+      if (this._activeBuffer.x == 0
+        && this._activeBuffer.y > this._activeBuffer.scrollTop
+        && this._activeBuffer.y <= this._activeBuffer.scrollBottom
+        && this._isWrappedAt(this._activeBuffer.ybase + this._activeBuffer.y)) {
+        this._activeBuffer.setWrapped(this._activeBuffer.ybase + this._activeBuffer.y, false);
+        this._activeBuffer.y--;
+        this._activeBuffer.x = this._bufferService.cols - 1;
+        // find last taken cell - last cell can have 3 different states:
+        // - hasContent(true) + hasWidth(1): narrow char - we are done
+        // - hasWidth(0): second part of wide char - we are done
+        // - hasContent(false) + hasWidth(1): empty cell due to early wrapping wide char, go one
+        //   cell further back
+        BufferLine? line = this._activeBuffer.lines.get(this._activeBuffer.ybase + this._activeBuffer.y);
+        if (line != null && line.hasWidth(this._activeBuffer.x) != 0 && line.hasContent(this._activeBuffer.x) == 0) {
+          this._activeBuffer.x--;
+          // We do this only once, since width=1 + hasContent=false currently happens only once
+          // before early wrapping of a wide char.
+          // This needs to be fixed once we support graphemes taking more than 2 cells.
+        }
+      }
+    }
+    this._restrictCursor();
+    return true;
+  }
+
+  bool _isWrappedAt(int absRow) {
+    BufferLine? line = this._activeBuffer.lines.get(absRow);
+    return line != null && line.isWrapped;
+  }
+
+  /**
+   * TAB
+   */
+  bool tab() {
+    if (this._activeBuffer.x >= this._bufferService.cols) {
+      return true;
+    }
+    int originalX = this._activeBuffer.x;
+    this._activeBuffer.x = this._activeBuffer.nextStop();
+    if (this._optionsService.rawOptions.screenReaderMode) {
+      this._onA11yTab.fire(this._activeBuffer.x - originalX);
+    }
+    return true;
+  }
+
+  /**
+   * SO
+   */
+  bool shiftOut() {
+    this._charsetService.setgLevel(1);
+    return true;
+  }
+
+  /**
+   * SI
+   */
+  bool shiftIn() {
+    this._charsetService.setgLevel(0);
+    return true;
+  }
+
+  /**
+   * Restrict cursor to viewport size / scroll margin (origin mode).
+   */
+  void _restrictCursor(int? maxColArg = null) {
+    int maxCol = if (maxColArg != null) { maxColArg } else { this._bufferService.cols - 1 };
+    this._activeBuffer.x = imin(maxCol, imax(0, this._activeBuffer.x));
+    this._activeBuffer.y = if (this._coreService.decPrivateModes.origin) {
+      imin(this._activeBuffer.scrollBottom, imax(this._activeBuffer.scrollTop, this._activeBuffer.y))
+    } else {
+      imin(this._bufferService.rows - 1, imax(0, this._activeBuffer.y))
+    };
+    this._dirtyRowTracker.markDirty(this._activeBuffer.y);
+  }
+
+  /**
+   * Set absolute cursor position.
+   */
+  void _setCursor(int x, int y) {
+    this._dirtyRowTracker.markDirty(this._activeBuffer.y);
+    if (this._coreService.decPrivateModes.origin) {
+      this._activeBuffer.x = x;
+      this._activeBuffer.y = this._activeBuffer.scrollTop + y;
+    } else {
+      this._activeBuffer.x = x;
+      this._activeBuffer.y = y;
+    }
+    this._restrictCursor();
+    this._dirtyRowTracker.markDirty(this._activeBuffer.y);
+  }
+
+  /**
+   * Set relative cursor position.
+   */
+  void _moveCursor(int x, int y) {
+    // for relative changes we have to make sure we are within 0 .. cols/rows - 1
+    // before calculating the new position
+    this._restrictCursor();
+    this._setCursor(this._activeBuffer.x + x, this._activeBuffer.y + y);
+  }
+
+  /** `params.params[i] || 1` */
+  int _p1(Params params, int i) {
+    int v = params.params[i];
+    return if (v != 0) { v } else { 1 };
+  }
+
+  /**
+   * CSI Ps A
+   * Cursor Up Ps Times (default = 1) (CUU).
+   */
+  bool cursorUp(Params params) {
+    // stop at scrollTop
+    int diffToTop = this._activeBuffer.y - this._activeBuffer.scrollTop;
+    if (diffToTop >= 0) {
+      this._moveCursor(0, -imin(diffToTop, this._p1(params, 0)));
+    } else {
+      this._moveCursor(0, -this._p1(params, 0));
+    }
+    return true;
+  }
+
+  /**
+   * CSI Ps B
+   * Cursor Down Ps Times (default = 1) (CUD).
+   */
+  bool cursorDown(Params params) {
+    // stop at scrollBottom
+    int diffToBottom = this._activeBuffer.scrollBottom - this._activeBuffer.y;
+    if (diffToBottom >= 0) {
+      this._moveCursor(0, imin(diffToBottom, this._p1(params, 0)));
+    } else {
+      this._moveCursor(0, this._p1(params, 0));
+    }
+    return true;
+  }
+
+  /**
+   * CSI Ps C
+   * Cursor Forward Ps Times (default = 1) (CUF).
+   */
+  bool cursorForward(Params params) {
+    this._moveCursor(this._p1(params, 0), 0);
+    return true;
+  }
+
+  /**
+   * CSI Ps D
+   * Cursor Backward Ps Times (default = 1) (CUB).
+   */
+  bool cursorBackward(Params params) {
+    this._moveCursor(-this._p1(params, 0), 0);
+    return true;
+  }
+
+  /**
+   * CSI Ps E
+   * Cursor Next Line Ps Times (default = 1) (CNL).
+   */
+  bool cursorNextLine(Params params) {
+    this.cursorDown(params);
+    this._activeBuffer.x = 0;
+    return true;
+  }
+
+  /**
+   * CSI Ps F
+   * Cursor Previous Line Ps Times (default = 1) (CPL).
+   */
+  bool cursorPrecedingLine(Params params) {
+    this.cursorUp(params);
+    this._activeBuffer.x = 0;
+    return true;
+  }
+
+  /**
+   * CSI Ps G
+   * Cursor Character Absolute  [column] (default = [row,1]) (CHA).
+   */
+  bool cursorCharAbsolute(Params params) {
+    this._setCursor(this._p1(params, 0) - 1, this._activeBuffer.y);
+    return true;
+  }
+
+  /**
+   * CSI Ps ; Ps H
+   * Cursor Position [row;column] (default = [1,1]) (CUP).
+   */
+  bool cursorPosition(Params params) {
+    this._setCursor(
+      // col
+      if (params.length >= 2) { this._p1(params, 1) - 1 } else { 0 },
+      // row
+      this._p1(params, 0) - 1
+    );
+    return true;
+  }
+
+  /**
+   * CSI Pm `  Character Position Absolute
+   *   [column] (default = [row,1]) (HPA).
+   */
+  bool charPosAbsolute(Params params) {
+    this._setCursor(this._p1(params, 0) - 1, this._activeBuffer.y);
+    return true;
+  }
+
+  /**
+   * CSI Pm a  Character Position Relative
+   *   [columns] (default = [row,col+1]) (HPR)
+   */
+  bool hPositionRelative(Params params) {
+    this._moveCursor(this._p1(params, 0), 0);
+    return true;
+  }
+
+  /**
+   * CSI Pm d  Vertical Position Absolute (VPA)
+   *   [row] (default = [1,column])
+   */
+  bool linePosAbsolute(Params params) {
+    this._setCursor(this._activeBuffer.x, this._p1(params, 0) - 1);
+    return true;
+  }
+
+  /**
+   * CSI Pm e  Vertical Position Relative (VPR)
+   *   [rows] (default = [row+1,column])
+   */
+  bool vPositionRelative(Params params) {
+    this._moveCursor(0, this._p1(params, 0));
+    return true;
+  }
+
+  /**
+   * CSI Ps ; Ps f
+   *   Horizontal and Vertical Position [row;column] (default =
+   *   [1,1]) (HVP).
+   */
+  bool hVPosition(Params params) {
+    this.cursorPosition(params);
+    return true;
+  }
+
+  /**
+   * CSI Ps g  Tab Clear (TBC).
+   *     Ps = 0  -> Clear Current Column (default).
+   *     Ps = 3  -> Clear All.
+   */
+  bool tabClear(Params params) {
+    int param = params.params[0];
+    if (param == 0) {
+      this._activeBuffer.tabs.delete(this._activeBuffer.x);
+    } else if (param == 3) {
+      this._activeBuffer.tabs = new Map();
+    }
+    return true;
+  }
+
+  /**
+   * CSI Ps I
+   *   Cursor Forward Tabulation Ps tab stops (default = 1) (CHT).
+   */
+  bool cursorForwardTab(Params params) {
+    if (this._activeBuffer.x >= this._bufferService.cols) {
+      return true;
+    }
+    int param = this._p1(params, 0);
+    while (param-- != 0) {
+      this._activeBuffer.x = this._activeBuffer.nextStop();
+    }
+    return true;
+  }
+
+  /**
+   * CSI Ps Z  Cursor Backward Tabulation Ps tab stops (default = 1) (CBT).
+   */
+  bool cursorBackwardTab(Params params) {
+    if (this._activeBuffer.x >= this._bufferService.cols) {
+      return true;
+    }
+    int param = this._p1(params, 0);
+    while (param-- != 0) {
+      this._activeBuffer.x = this._activeBuffer.prevStop();
+    }
+    return true;
+  }
+
+  /**
+   * CSI Ps " q  Select Character Protection Attribute (DECSCA).
+   */
+  bool selectProtected(Params params) {
+    int p = params.params[0];
+    if (p == 1) {
+      this._curAttrData.bg |= BgFlags.PROTECTED;
+    }
+    if (p == 2 || p == 0) {
+      this._curAttrData.bg &= BgFlags.PROTECTED ^ -1;
+    }
+    return true;
+  }
+
+  /**
+   * Helper method to erase cells in a terminal row.
+   * The cell gets replaced with the eraseChar of the terminal.
+   */
+  void _eraseInBufferLine(int y, int start, int end, bool clearWrap = false, bool respectProtect = false) {
+    BufferLine? line = this._activeBuffer.lines.get(this._activeBuffer.ybase + y);
+    if (line == null) {
+      return;
+    }
+    line.replaceCells(
+      start,
+      end,
+      this._activeBuffer.getNullCell(this._eraseAttrData()),
+      respectProtect
+    );
+    if (clearWrap) {
+      this._activeBuffer.setWrapped(this._activeBuffer.ybase + y, false);
+    }
+  }
+
+  /**
+   * Helper method to reset cells in a terminal row. The cell gets replaced with the eraseChar of
+   * the terminal and the isWrapped property is set to false.
+   */
+  void _resetBufferLine(int y, bool respectProtect = false) {
+    BufferLine? line = this._activeBuffer.lines.get(this._activeBuffer.ybase + y);
+    if (line != null) {
+      line.fill(this._activeBuffer.getNullCell(this._eraseAttrData()), respectProtect);
+      this._bufferService.buffer().clearMarkers(this._activeBuffer.ybase + y);
+      this._activeBuffer.setWrapped(this._activeBuffer.ybase + y, false);
+    }
+  }
+
+  /**
+   * CSI Ps J  Erase in Display (ED).
+   *     Ps = 0  -> Erase Below (default).
+   *     Ps = 1  -> Erase Above.
+   *     Ps = 2  -> Erase All.
+   *     Ps = 3  -> Erase Saved Lines (xterm).
+   * CSI ? Ps J
+   *   Erase in Display (DECSED).
+   */
+  bool eraseInDisplay(Params params, bool respectProtect = false) {
+    this._restrictCursor(this._bufferService.cols);
+    int j = 0;
+    int p = params.params[0];
+    if (p == 0) {
+      j = this._activeBuffer.y;
+      this._dirtyRowTracker.markDirty(j);
+      this._eraseInBufferLine(j++, this._activeBuffer.x, this._bufferService.cols, this._activeBuffer.x == 0, respectProtect);
+      for (; j < this._bufferService.rows; j++) {
+        this._resetBufferLine(j, respectProtect);
+      }
+      this._dirtyRowTracker.markDirty(j);
+    } else if (p == 1) {
+      j = this._activeBuffer.y;
+      this._dirtyRowTracker.markDirty(j);
+      // Deleted front part of line and everything before. This line will no longer be wrapped.
+      this._eraseInBufferLine(j, 0, this._activeBuffer.x + 1, true, respectProtect);
+      if (this._activeBuffer.x + 1 >= this._bufferService.cols) {
+        // Deleted entire previous line. This next line can no longer be wrapped.
+        this._activeBuffer.setWrapped(j + 1, false);
+      }
+      while (j-- != 0) {
+        this._resetBufferLine(j, respectProtect);
+      }
+      this._dirtyRowTracker.markDirty(0);
+    } else if (p == 2) {
+      if (this._optionsService.rawOptions.scrollOnEraseInDisplay) {
+        j = this._bufferService.rows;
+        this._dirtyRowTracker.markRangeDirty(0, j - 1);
+        while (j-- != 0) {
+          BufferLine? currentLine = this._activeBuffer.lines.get(this._activeBuffer.ybase + j);
+          if (currentLine != null && currentLine.getTrimmedLength() != 0) {
+            break;
+          }
+        }
+        for (; j >= 0; j--) {
+          this._bufferService.scroll(this._eraseAttrData());
+        }
+      } else {
+        j = this._bufferService.rows;
+        this._dirtyRowTracker.markDirty(j - 1);
+        while (j-- != 0) {
+          this._resetBufferLine(j, respectProtect);
+        }
+        this._dirtyRowTracker.markDirty(0);
+      }
+    } else if (p == 3) {
+      // Clear scrollback (everything not in viewport)
+      int scrollBackSize = this._activeBuffer.lines.length - this._bufferService.rows;
+      if (scrollBackSize > 0) {
+        this._activeBuffer.lines.trimStart(scrollBackSize);
+        this._activeBuffer.ybase = imax(this._activeBuffer.ybase - scrollBackSize, 0);
+        this._activeBuffer.ydisp = imax(this._activeBuffer.ydisp - scrollBackSize, 0);
+        if (this._activeBuffer == this._bufferService.buffers.normal()) {
+          this._bufferService.isUserScrolling = false;
+        }
+        // Force a scroll event to refresh viewport
+        this._onScroll.fire(0);
+      }
+    }
+    return true;
+  }
+
+  /**
+   * CSI Ps K  Erase in Line (EL).
+   *     Ps = 0  -> Erase to Right (default).
+   *     Ps = 1  -> Erase to Left.
+   *     Ps = 2  -> Erase All.
+   * CSI ? Ps K
+   *   Erase in Line (DECSEL).
+   */
+  bool eraseInLine(Params params, bool respectProtect = false) {
+    this._restrictCursor(this._bufferService.cols);
+    int p = params.params[0];
+    if (p == 0) {
+      this._eraseInBufferLine(this._activeBuffer.y, this._activeBuffer.x, this._bufferService.cols, this._activeBuffer.x == 0, respectProtect);
+    } else if (p == 1) {
+      this._eraseInBufferLine(this._activeBuffer.y, 0, this._activeBuffer.x + 1, false, respectProtect);
+    } else if (p == 2) {
+      this._eraseInBufferLine(this._activeBuffer.y, 0, this._bufferService.cols, true, respectProtect);
+    }
+    this._dirtyRowTracker.markDirty(this._activeBuffer.y);
+    return true;
+  }
+
+  /**
+   * CSI Ps L
+   * Insert Ps Line(s) (default = 1) (IL).
+   */
+  bool insertLines(Params params) {
+    this._restrictCursor();
+    int param = this._p1(params, 0);
+
+    if (this._activeBuffer.y > this._activeBuffer.scrollBottom || this._activeBuffer.y < this._activeBuffer.scrollTop) {
+      return true;
+    }
+
+    int row = this._activeBuffer.ybase + this._activeBuffer.y;
+
+    int scrollBottomRowsOffset = this._bufferService.rows - 1 - this._activeBuffer.scrollBottom;
+    int scrollBottomAbsolute = this._bufferService.rows - 1 + this._activeBuffer.ybase - scrollBottomRowsOffset + 1;
+    while (param-- != 0) {
+      // test: echo -e '\e[44m\e[1L\e[0m'
+      // blankLine(true) - xterm/linux behavior
+      this._activeBuffer.lines.splice(scrollBottomAbsolute - 1, 1);
+      this._activeBuffer.lines.splice(row, 0, this._activeBuffer.getBlankLine(this._eraseAttrData()));
+    }
+
+    this._dirtyRowTracker.markRangeDirty(this._activeBuffer.y, this._activeBuffer.scrollBottom);
+    this._activeBuffer.x = 0; // see https://vt100.net/docs/vt220-rm/chapter4.html - vt220 only?
+    return true;
+  }
+
+  /**
+   * CSI Ps M
+   * Delete Ps Line(s) (default = 1) (DL).
+   */
+  bool deleteLines(Params params) {
+    this._restrictCursor();
+    int param = this._p1(params, 0);
+
+    if (this._activeBuffer.y > this._activeBuffer.scrollBottom || this._activeBuffer.y < this._activeBuffer.scrollTop) {
+      return true;
+    }
+
+    int row = this._activeBuffer.ybase + this._activeBuffer.y;
+
+    int j = this._bufferService.rows - 1 - this._activeBuffer.scrollBottom;
+    j = this._bufferService.rows - 1 + this._activeBuffer.ybase - j;
+    while (param-- != 0) {
+      // test: echo -e '\e[44m\e[1M\e[0m'
+      // blankLine(true) - xterm/linux behavior
+      this._activeBuffer.lines.splice(row, 1);
+      this._activeBuffer.lines.splice(j, 0, this._activeBuffer.getBlankLine(this._eraseAttrData()));
+    }
+
+    this._dirtyRowTracker.markRangeDirty(this._activeBuffer.y, this._activeBuffer.scrollBottom);
+    this._activeBuffer.x = 0; // see https://vt100.net/docs/vt220-rm/chapter4.html - vt220 only?
+    return true;
+  }
+
+  /**
+   * CSI Ps @
+   * Insert Ps (Blank) Character(s) (default = 1) (ICH).
+   */
+  bool insertChars(Params params) {
+    this._restrictCursor();
+    BufferLine? line = this._activeBuffer.lines.get(this._activeBuffer.ybase + this._activeBuffer.y);
+    if (line != null) {
+      line.insertCells(
+        this._activeBuffer.x,
+        this._p1(params, 0),
+        this._activeBuffer.getNullCell(this._eraseAttrData())
+      );
+      this._dirtyRowTracker.markDirty(this._activeBuffer.y);
+    }
+    return true;
+  }
+
+  /**
+   * CSI Ps P
+   * Delete Ps Character(s) (default = 1) (DCH).
+   */
+  bool deleteChars(Params params) {
+    this._restrictCursor();
+    BufferLine? line = this._activeBuffer.lines.get(this._activeBuffer.ybase + this._activeBuffer.y);
+    if (line != null) {
+      line.deleteCells(
+        this._activeBuffer.x,
+        this._p1(params, 0),
+        this._activeBuffer.getNullCell(this._eraseAttrData())
+      );
+      this._dirtyRowTracker.markDirty(this._activeBuffer.y);
+    }
+    return true;
+  }
+
+  /**
+   * CSI Ps S  Scroll up Ps lines (default = 1) (SU).
+   */
+  bool scrollUp(Params params) {
+    int param = this._p1(params, 0);
+
+    while (param-- != 0) {
+      this._activeBuffer.lines.splice(this._activeBuffer.ybase + this._activeBuffer.scrollTop, 1);
+      this._activeBuffer.lines.splice(this._activeBuffer.ybase + this._activeBuffer.scrollBottom, 0, this._activeBuffer.getBlankLine(this._eraseAttrData()));
+    }
+    this._dirtyRowTracker.markRangeDirty(this._activeBuffer.scrollTop, this._activeBuffer.scrollBottom);
+    return true;
+  }
+
+  /**
+   * CSI Ps T  Scroll down Ps lines (default = 1) (SD).
+   */
+  bool scrollDown(Params params) {
+    int param = this._p1(params, 0);
+
+    while (param-- != 0) {
+      this._activeBuffer.lines.splice(this._activeBuffer.ybase + this._activeBuffer.scrollBottom, 1);
+      this._activeBuffer.lines.splice(this._activeBuffer.ybase + this._activeBuffer.scrollTop, 0, this._activeBuffer.getBlankLine(DEFAULT_ATTR_DATA));
+    }
+    this._dirtyRowTracker.markRangeDirty(this._activeBuffer.scrollTop, this._activeBuffer.scrollBottom);
+    return true;
+  }
+
+  /**
+   * CSI Ps SP @  Scroll left Ps columns (default = 1) (SL) ECMA-48
+   */
+  bool scrollLeft(Params params) {
+    if (this._activeBuffer.y > this._activeBuffer.scrollBottom || this._activeBuffer.y < this._activeBuffer.scrollTop) {
+      return true;
+    }
+    int param = this._p1(params, 0);
+    for (int y = this._activeBuffer.scrollTop; y <= this._activeBuffer.scrollBottom; ++y) {
+      int row = this._activeBuffer.ybase + y;
+      BufferLine? line = this._activeBuffer.lines.get(row);
+      if (line != null) {
+        line.deleteCells(0, param, this._activeBuffer.getNullCell(this._eraseAttrData()));
+      }
+      this._activeBuffer.setWrapped(row, false);
+    }
+    this._dirtyRowTracker.markRangeDirty(this._activeBuffer.scrollTop, this._activeBuffer.scrollBottom);
+    return true;
+  }
+
+  /**
+   * CSI Ps SP A  Scroll right Ps columns (default = 1) (SR) ECMA-48
+   */
+  bool scrollRight(Params params) {
+    if (this._activeBuffer.y > this._activeBuffer.scrollBottom || this._activeBuffer.y < this._activeBuffer.scrollTop) {
+      return true;
+    }
+    int param = this._p1(params, 0);
+    for (int y = this._activeBuffer.scrollTop; y <= this._activeBuffer.scrollBottom; ++y) {
+      int row = this._activeBuffer.ybase + y;
+      BufferLine? line = this._activeBuffer.lines.get(row);
+      this._activeBuffer.setWrapped(row, false);
+      if (line != null) {
+        line.insertCells(0, param, this._activeBuffer.getNullCell(this._eraseAttrData()));
+      }
+    }
+    this._dirtyRowTracker.markRangeDirty(this._activeBuffer.scrollTop, this._activeBuffer.scrollBottom);
+    return true;
+  }
+
+  /**
+   * CSI Pm ' }
+   * Insert Ps Column(s) (default = 1) (DECIC), VT420 and up.
+   */
+  bool insertColumns(Params params) {
+    if (this._activeBuffer.y > this._activeBuffer.scrollBottom || this._activeBuffer.y < this._activeBuffer.scrollTop) {
+      return true;
+    }
+    int param = this._p1(params, 0);
+    for (int y = this._activeBuffer.scrollTop; y <= this._activeBuffer.scrollBottom; ++y) {
+      int row = this._activeBuffer.ybase + y;
+      this._activeBuffer.setWrapped(row, false);
+      BufferLine? line = this._activeBuffer.lines.get(row);
+      if (line != null) {
+        line.insertCells(this._activeBuffer.x, param, this._activeBuffer.getNullCell(this._eraseAttrData()));
+      }
+    }
+    this._dirtyRowTracker.markRangeDirty(this._activeBuffer.scrollTop, this._activeBuffer.scrollBottom);
+    return true;
+  }
+
+  /**
+   * CSI Pm ' ~
+   * Delete Ps Column(s) (default = 1) (DECDC), VT420 and up.
+   */
+  bool deleteColumns(Params params) {
+    if (this._activeBuffer.y > this._activeBuffer.scrollBottom || this._activeBuffer.y < this._activeBuffer.scrollTop) {
+      return true;
+    }
+    int param = this._p1(params, 0);
+    for (int y = this._activeBuffer.scrollTop; y <= this._activeBuffer.scrollBottom; ++y) {
+      int row = this._activeBuffer.ybase + y;
+      BufferLine? line = this._activeBuffer.lines.get(row);
+      this._activeBuffer.setWrapped(row, false);
+      if (line != null) {
+        line.deleteCells(this._activeBuffer.x, param, this._activeBuffer.getNullCell(this._eraseAttrData()));
+      }
+    }
+    this._dirtyRowTracker.markRangeDirty(this._activeBuffer.scrollTop, this._activeBuffer.scrollBottom);
+    return true;
+  }
+
+  /**
+   * CSI Ps X
+   * Erase Ps Character(s) (default = 1) (ECH).
+   */
+  bool eraseChars(Params params) {
+    this._restrictCursor();
+    BufferLine? line = this._activeBuffer.lines.get(this._activeBuffer.ybase + this._activeBuffer.y);
+    if (line != null) {
+      line.replaceCells(
+        this._activeBuffer.x,
+        this._activeBuffer.x + this._p1(params, 0),
+        this._activeBuffer.getNullCell(this._eraseAttrData())
+      );
+      this._dirtyRowTracker.markDirty(this._activeBuffer.y);
+    }
+    return true;
+  }
+
+  /**
+   * CSI Ps b  Repeat the preceding graphic character Ps times (REP).
+   */
+  bool repeatPrecedingCharacter(Params params) {
+    int joinState = this._parser.precedingJoinState;
+    if (joinState == 0) {
+      return true;
+    }
+
+    int length = this._p1(params, 0);
+    int chWidth = UnicodeService_extractWidth(joinState);
+    int x = this._activeBuffer.x - chWidth;
+    BufferLine? bufferRow = this._activeBuffer.lines.get(this._activeBuffer.ybase + this._activeBuffer.y);
+    if (bufferRow == null) {
+      return true;
+    }
+    string text = bufferRow.getString(x);
+    Uint32Array data = new Uint32Array(text.length * length);
+    int idata = 0;
+    for (int itext = 0; itext < text.length;) {
+      int ch = (text as JsValue).codePointAt(itext) as int;
+      data[idata++] = ch;
+      itext += if (ch > 0xffff) { 2 } else { 1 };
+    }
+    int tlength = idata;
+    for (int i = 1; i < length; ++i) {
+      data.copyWithin(tlength, 0, idata);
+      tlength += idata;
+    }
+    this.print(data, 0, tlength);
+    return true;
+  }
+
+  /**
+   * CSI Ps c  Send Device Attributes (Primary DA).
+   */
+  bool sendDeviceAttributesPrimary(Params params) {
+    if (params.params[0] > 0) {
+      return true;
+    }
+    if (this._is("xterm") || this._is("rxvt-unicode") || this._is("screen")) {
+      this._coreService.triggerDataEvent(C0.ESC + "[?1;2c");
+    } else if (this._is("linux")) {
+      this._coreService.triggerDataEvent(C0.ESC + "[?6c");
+    }
+    return true;
+  }
+
+  /**
+   * CSI > Ps c
+   *   Send Device Attributes (Secondary DA).
+   */
+  bool sendDeviceAttributesSecondary(Params params) {
+    if (params.params[0] > 0) {
+      return true;
+    }
+    // xterm and urxvt
+    // seem to spit this
+    // out around ~370 times (?).
+    if (this._is("xterm")) {
+      this._coreService.triggerDataEvent(C0.ESC + "[>0;276;0c");
+    } else if (this._is("rxvt-unicode")) {
+      this._coreService.triggerDataEvent(C0.ESC + "[>85;95;0c");
+    } else if (this._is("linux")) {
+      // not supported by linux console.
+      // linux console echoes parameters.
+      this._coreService.triggerDataEvent("" + params.params[0] + "c");
+    } else if (this._is("screen")) {
+      this._coreService.triggerDataEvent(C0.ESC + "[>83;40003;0c");
+    }
+    return true;
+  }
+
+  /**
+   * CSI > Ps q  Report xterm name and version (XTVERSION).
+   */
+  bool sendXtVersion(Params params) {
+    if (params.params[0] > 0) {
+      return true;
+    }
+    this._coreService.triggerDataEvent(C0.ESC + "P>|xterm.js(" + XTERM_VERSION + ")" + C0.ESC + "\\");
+    return true;
+  }
+
+  /**
+   * Evaluate if the current terminal is the given argument.
+   */
+  bool _is(string term) {
+    return this._optionsService.rawOptions.termName.startsWith(term);
+  }
+
+  /**
+   * CSI Pm h  Set Mode (SM).
+   */
+  bool setMode(Params params) {
+    for (int i = 0; i < params.length; i++) {
+      int p = params.params[i];
+      if (p == 4) {
+        this._coreService.modes.insertMode = true;
+      } else if (p == 20) {
+        this._optionsService.setOption("convertEol", true as JsValue);
+      }
+    }
+    return true;
+  }
+
+  void _activateAlt() {
+    if (_opt(this._optionsService.rawOptions.vtExtensions, "kittyKeyboard")) {
+      IKittyKeyboardState state = this._coreService.kittyKeyboard;
+      state.mainFlags = state.flags;
+      state.flags = state.altFlags;
+    }
+    this._bufferService.buffers.activateAltBuffer(this._eraseAttrData());
+    this._coreService.isCursorInitialized = true;
+    this._onRequestRefreshRows.fire(null);
+    this._onRequestSyncScrollBar.fire();
+  }
+
+  /**
+   * CSI ? Pm h
+   *   DEC Private Mode Set (DECSET).
+   */
+  bool setModePrivate(Params params) {
+    for (int i = 0; i < params.length; i++) {
+      int p = params.params[i];
+      if (p == 1) {
+        this._coreService.decPrivateModes.applicationCursorKeys = true;
+      } else if (p == 2) {
+        this._charsetService.setgCharset(0, DEFAULT_CHARSET);
+        this._charsetService.setgCharset(1, DEFAULT_CHARSET);
+        this._charsetService.setgCharset(2, DEFAULT_CHARSET);
+        this._charsetService.setgCharset(3, DEFAULT_CHARSET);
+        // set VT100 mode here
+      } else if (p == 3) {
+        /**
+         * DECCOLM - 132 column mode.
+         * This is only active if 'SetWinLines' (24) is enabled
+         * through `options.windowsOptions`.
+         */
+        if (_opt(this._optionsService.rawOptions.windowOptions, "setWinLines")) {
+          this._bufferService.resize(132, this._bufferService.rows);
+          this._onRequestReset.fire();
+        }
+      } else if (p == 6) {
+        this._coreService.decPrivateModes.origin = true;
+        this._setCursor(0, 0);
+      } else if (p == 7) {
+        this._coreService.decPrivateModes.wraparound = true;
+      } else if (p == 12) {
+        if (_opt(this._optionsService.rawOptions.quirks, "allowSetCursorBlink")) {
+          this._optionsService.setOption("cursorBlink", true as JsValue);
+        }
+      } else if (p == 45) {
+        this._coreService.decPrivateModes.reverseWraparound = true;
+      } else if (p == 66) {
+        this._logService.debug("Serial port requested application keypad.");
+        this._coreService.decPrivateModes.applicationKeypad = true;
+        this._onRequestSyncScrollBar.fire();
+      } else if (p == 9) { // X10 Mouse
+        // no release, no motion, no wheel, no modifiers.
+        this._mouseStateService.setActiveProtocol("X10");
+      } else if (p == 1000) { // vt200 mouse
+        // no motion.
+        this._mouseStateService.setActiveProtocol("VT200");
+      } else if (p == 1002) { // button event mouse
+        this._mouseStateService.setActiveProtocol("DRAG");
+      } else if (p == 1003) { // any event mouse
+        // any event - sends motion events,
+        // even if there is no button held down.
+        this._mouseStateService.setActiveProtocol("ANY");
+      } else if (p == 1004) { // send focusin/focusout events
+        // focusin: ^[[I
+        // focusout: ^[[O
+        this._coreService.decPrivateModes.sendFocus = true;
+        this._onRequestSendFocus.fire();
+      } else if (p == 1005) { // utf8 ext mode mouse - removed in #2507
+        this._logService.debug("DECSET 1005 not supported (see #2507)");
+      } else if (p == 1006) { // sgr ext mode mouse
+        this._mouseStateService.setActiveEncoding("SGR");
+      } else if (p == 1015) { // urxvt ext mode mouse - removed in #2507
+        this._logService.debug("DECSET 1015 not supported (see #2507)");
+      } else if (p == 1016) { // sgr pixels mode mouse
+        this._mouseStateService.setActiveEncoding("SGR_PIXELS");
+      } else if (p == 25) { // show cursor
+        this._coreService.isCursorHidden = false;
+      } else if (p == 1048) { // alt screen cursor
+        this.saveCursor();
+      } else if (p == 1049) { // alt screen buffer cursor
+        this.saveCursor();
+        // FALL-THROUGH
+        this._activateAlt();
+      } else if (p == 47 || p == 1047) { // alt screen buffer
+        this._activateAlt();
+      } else if (p == 2004) { // bracketed paste mode (https://cirw.in/blog/bracketed-paste)
+        // Modern xterm and urxvt support bracketed paste mode
+        this._coreService.decPrivateModes.bracketedPasteMode = true;
+      } else if (p == 2026) { // synchronized output
+        this._coreService.decPrivateModes.synchronizedOutput = true;
+      } else if (p == 2031) { // color scheme updates
+        if (_optDefaultTrue(this._optionsService.rawOptions.vtExtensions, "colorSchemeQuery")) {
+          this._coreService.decPrivateModes.colorSchemeUpdates = true;
+        }
+      } else if (p == 9001) { // win32-input-mode
+        if (_opt(this._optionsService.rawOptions.vtExtensions, "win32InputMode")) {
+          this._coreService.decPrivateModes.win32InputMode = true;
+        }
+      }
+    }
+    return true;
+  }
+
+  /**
+   * CSI Pm l  Reset Mode (RM).
+   */
+  bool resetMode(Params params) {
+    for (int i = 0; i < params.length; i++) {
+      int p = params.params[i];
+      if (p == 4) {
+        this._coreService.modes.insertMode = false;
+      } else if (p == 20) {
+        this._optionsService.setOption("convertEol", false as JsValue);
+      }
+    }
+    return true;
+  }
+
+  /**
+   * CSI ? Pm l
+   *   DEC Private Mode Reset (DECRST).
+   */
+  bool resetModePrivate(Params params) {
+    for (int i = 0; i < params.length; i++) {
+      int p = params.params[i];
+      if (p == 1) {
+        this._coreService.decPrivateModes.applicationCursorKeys = false;
+      } else if (p == 3) {
+        /**
+         * DECCOLM - 80 column mode.
+         * This is only active if 'SetWinLines' (24) is enabled
+         * through `options.windowsOptions`.
+         */
+        if (_opt(this._optionsService.rawOptions.windowOptions, "setWinLines")) {
+          this._bufferService.resize(80, this._bufferService.rows);
+          this._onRequestReset.fire();
+        }
+      } else if (p == 6) {
+        this._coreService.decPrivateModes.origin = false;
+        this._setCursor(0, 0);
+      } else if (p == 7) {
+        this._coreService.decPrivateModes.wraparound = false;
+      } else if (p == 12) {
+        if (_opt(this._optionsService.rawOptions.quirks, "allowSetCursorBlink")) {
+          this._optionsService.setOption("cursorBlink", false as JsValue);
+        }
+      } else if (p == 45) {
+        this._coreService.decPrivateModes.reverseWraparound = false;
+      } else if (p == 66) {
+        this._logService.debug("Switching back to normal keypad.");
+        this._coreService.decPrivateModes.applicationKeypad = false;
+        this._onRequestSyncScrollBar.fire();
+      } else if (p == 9 || p == 1000 || p == 1002 || p == 1003) { // mouse
+        this._mouseStateService.setActiveProtocol("NONE");
+      } else if (p == 1004) { // send focusin/focusout events
+        this._coreService.decPrivateModes.sendFocus = false;
+      } else if (p == 1005) { // utf8 ext mode mouse - removed in #2507
+        this._logService.debug("DECRST 1005 not supported (see #2507)");
+      } else if (p == 1006) { // sgr ext mode mouse
+        this._mouseStateService.setActiveEncoding("DEFAULT");
+      } else if (p == 1015) { // urxvt ext mode mouse - removed in #2507
+        this._logService.debug("DECRST 1015 not supported (see #2507)");
+      } else if (p == 1016) { // sgr pixels mode mouse
+        this._mouseStateService.setActiveEncoding("DEFAULT");
+      } else if (p == 25) { // hide cursor
+        this._coreService.isCursorHidden = true;
+      } else if (p == 1048) { // alt screen cursor
+        this.restoreCursor();
+      } else if (p == 1049 || p == 47 || p == 1047) { // normal screen buffer
+        if (_opt(this._optionsService.rawOptions.vtExtensions, "kittyKeyboard")) {
+          IKittyKeyboardState state = this._coreService.kittyKeyboard;
+          state.altFlags = state.flags;
+          state.flags = state.mainFlags;
+        }
+        // Ensure the selection manager has the correct buffer
+        this._bufferService.buffers.activateNormalBuffer();
+        if (p == 1049) {
+          this.restoreCursor();
+        }
+        this._coreService.isCursorInitialized = true;
+        this._onRequestRefreshRows.fire(null);
+        this._onRequestSyncScrollBar.fire();
+      } else if (p == 2004) { // bracketed paste mode
+        this._coreService.decPrivateModes.bracketedPasteMode = false;
+      } else if (p == 2026) { // synchronized output
+        this._coreService.decPrivateModes.synchronizedOutput = false;
+        this._onRequestRefreshRows.fire(null);
+      } else if (p == 2031) { // color scheme updates
+        if (_optDefaultTrue(this._optionsService.rawOptions.vtExtensions, "colorSchemeQuery")) {
+          this._coreService.decPrivateModes.colorSchemeUpdates = false;
+        }
+      } else if (p == 9001) { // win32-input-mode
+        if (_opt(this._optionsService.rawOptions.vtExtensions, "win32InputMode")) {
+          this._coreService.decPrivateModes.win32InputMode = false;
+        }
+      }
+    }
+    return true;
+  }
+
+  /**
+   * CSI Ps $ p Request ANSI Mode (DECRQM).
+   * CSI ? Ps $ p Request DEC private mode (DECRQM).
+   * Reply: CSI [?] Ps ; Pm $ y with Pm 0 not recognized, 1 set, 2 reset, 3 permanently set,
+   * 4 permanently reset.
+   */
+  bool requestMode(Params params, bool ansi) {
+    // return value as in DECRPM
+    int NOT_RECOGNIZED = 0;
+    int SET = 1;
+    int RESET = 2;
+    int PERMANENTLY_SET = 3;
+    int PERMANENTLY_RESET = 4;
+
+    // access helpers
+    CoreService cs = this._coreService;
+    string mouseProtocol = this._mouseStateService.activeProtocol();
+    string mouseEncoding = this._mouseStateService.activeEncoding();
+    int cols = this._bufferService.cols;
+    bool altActive = this._bufferService.buffers.active() == this._bufferService.buffers.alt();
+    TerminalOptions opts = this._optionsService.rawOptions;
+    func(int, int)->bool f = (int m, int v) => {
+      cs.triggerDataEvent(C0.ESC + "[" + (if (ansi) { "" } else { "?" }) + m + ";" + v + "$y");
+      return true;
+    };
+    func(bool)->int b2v = (bool value) => if (value) { SET } else { RESET };
+
+    int p = params.params[0];
+
+    if (ansi) {
+      if (p == 2) { return f(p, PERMANENTLY_RESET); }
+      if (p == 4) { return f(p, b2v(cs.modes.insertMode)); }
+      if (p == 12) { return f(p, PERMANENTLY_SET); }
+      if (p == 20) { return f(p, b2v(opts.convertEol)); }
+      return f(p, NOT_RECOGNIZED);
+    }
+
+    IDecPrivateModesRef dm = new IDecPrivateModesRef(cs);
+    if (p == 1) { return f(p, b2v(dm.m().applicationCursorKeys)); }
+    if (p == 3) {
+      return f(p, if (_opt(opts.windowOptions, "setWinLines")) {
+        if (cols == 80) { RESET } else { if (cols == 132) { SET } else { NOT_RECOGNIZED } }
+      } else { NOT_RECOGNIZED });
+    }
+    if (p == 6) { return f(p, b2v(dm.m().origin)); }
+    if (p == 7) { return f(p, b2v(dm.m().wraparound)); }
+    if (p == 8) { return f(p, PERMANENTLY_SET); }
+    if (p == 9) { return f(p, b2v(mouseProtocol == "X10")); }
+    if (p == 12) { return f(p, b2v(opts.cursorBlink)); }
+    if (p == 25) { return f(p, b2v(!cs.isCursorHidden)); }
+    if (p == 45) { return f(p, b2v(dm.m().reverseWraparound)); }
+    if (p == 66) { return f(p, b2v(dm.m().applicationKeypad)); }
+    if (p == 67) { return f(p, PERMANENTLY_RESET); }
+    if (p == 1000) { return f(p, b2v(mouseProtocol == "VT200")); }
+    if (p == 1002) { return f(p, b2v(mouseProtocol == "DRAG")); }
+    if (p == 1003) { return f(p, b2v(mouseProtocol == "ANY")); }
+    if (p == 1004) { return f(p, b2v(dm.m().sendFocus)); }
+    if (p == 1005) { return f(p, PERMANENTLY_RESET); }
+    if (p == 1006) { return f(p, b2v(mouseEncoding == "SGR")); }
+    if (p == 1015) { return f(p, PERMANENTLY_RESET); }
+    if (p == 1016) { return f(p, b2v(mouseEncoding == "SGR_PIXELS")); }
+    if (p == 1048) { return f(p, SET); } // xterm always returns SET here
+    if (p == 47 || p == 1047 || p == 1049) { return f(p, b2v(altActive)); }
+    if (p == 2004) { return f(p, b2v(dm.m().bracketedPasteMode)); }
+    if (p == 2026) { return f(p, b2v(dm.m().synchronizedOutput)); }
+    if (p == 9001) {
+      return if (_opt(opts.vtExtensions, "win32InputMode")) { f(p, b2v(dm.m().win32InputMode)) } else { f(p, NOT_RECOGNIZED) };
+    }
+    return f(p, NOT_RECOGNIZED);
+  }
+
+  /**
+   * Helper to write color information packed with color mode.
+   */
+  int _updateAttrColor(int colorIn, int mode, int c1, int c2, int c3) {
+    int color = colorIn;
+    if (mode == 2) {
+      color |= Attributes.CM_RGB;
+      color &= Attributes.RGB_MASK ^ -1;
+      color |= fromColorRGB([c1, c2, c3]);
+    } else if (mode == 5) {
+      color &= (Attributes.CM_MASK | Attributes.RGB_MASK) ^ -1;
+      color |= Attributes.CM_P256 | (c1 & 0xff);
+    }
+    return color;
+  }
+
+  /**
+   * Helper to extract and apply color params/subparams.
+   * Returns advance for params index.
+   */
+  int _extractColor(Params params, int pos, AttributeData attr) {
+    // normalize params
+    // meaning: [target, CM, ign, val, val, val]
+    // RGB    : [ 38/48,  2, ign,   r,   g,   b]
+    // P256   : [ 38/48,  5, ign,   v, ign, ign]
+    int[] accu = [0, 0, -1, 0, 0, 0];
+
+    // alignment placeholder for non color space sequences
+    int cSpace = 0;
+
+    // return advance we took in params
+    int advance = 0;
+
+    while (true) {
+      accu[advance + cSpace] = params.params[pos + advance];
+      if (params.hasSubParams(pos + advance)) {
+        Int32Array? sub = params.getSubParams(pos + advance);
+        if (sub != null) {
+          Int32Array subparams = sub;
+          int i = 0;
+          while (true) {
+            if (accu[1] == 5) {
+              cSpace = 1;
+            }
+            int target = advance + i + 1 + cSpace;
+            if (target < accu.length) {
+              accu[target] = subparams[i];
+            }
+            ++i;
+            if (!(i < subparams.length && i + advance + 1 + cSpace < accu.length)) {
+              break;
+            }
+          }
+        }
+        break;
+      }
+      // exit early if can decide color mode with semicolons
+      if ((accu[1] == 5 && advance + cSpace >= 2)
+        || (accu[1] == 2 && advance + cSpace >= 5)) {
+        break;
+      }
+      // offset colorSpace slot for semicolon mode
+      if (accu[1] != 0) {
+        cSpace = 1;
+      }
+      ++advance;
+      if (!(advance + pos < params.length && advance + cSpace < accu.length)) {
+        break;
+      }
+    }
+
+    // set default values to 0
+    for (int i = 2; i < accu.length; ++i) {
+      if (accu[i] == -1) {
+        accu[i] = 0;
+      }
+    }
+
+    // apply colors
+    if (accu[0] == 38) {
+      attr.fg = this._updateAttrColor(attr.fg, accu[1], accu[3], accu[4], accu[5]);
+    } else if (accu[0] == 48) {
+      attr.bg = this._updateAttrColor(attr.bg, accu[1], accu[3], accu[4], accu[5]);
+    } else if (accu[0] == 58) {
+      attr.extended = attr.extended.clone();
+      attr.extended.setUnderlineColor(this._updateAttrColor(attr.extended.getUnderlineColor(), accu[1], accu[3], accu[4], accu[5]));
+    }
+
+    return advance;
+  }
+
+  /**
+   * SGR 4 subparams:
+   *    4:0   -   equal to SGR 24 (turn off all underline)
+   *    4:1   -   equal to SGR 4 (single underline)
+   *    4:2   -   equal to SGR 21 (double underline)
+   *    4:3   -   curly underline
+   *    4:4   -   dotted underline
+   *    4:5   -   dashed underline
+   */
+  void _processUnderline(int styleIn, AttributeData attr) {
+    int style = styleIn;
+    // treat extended attrs as immutable, thus always clone from old one
+    // this is needed since the buffer only holds references to it
+    attr.extended = attr.extended.clone();
+
+    // default to 1 == single underline
+    if (style == -1 || style > 5) {
+      style = 1;
+    }
+    attr.extended.setUnderlineStyle(style);
+    attr.fg |= FgFlags.UNDERLINE;
+
+    // 0 deactivates underline
+    if (style == 0) {
+      attr.fg &= FgFlags.UNDERLINE ^ -1;
+    }
+
+    // update HAS_EXTENDED in BG
+    attr.updateExtended();
+  }
+
+  void _processSGR0(AttributeData attr) {
+    attr.fg = DEFAULT_ATTR_DATA.fg;
+    attr.bg = DEFAULT_ATTR_DATA.bg;
+    attr.extended = attr.extended.clone();
+    // Reset underline style and color. Note that we don't want to reset other
+    // fields such as the url id.
+    attr.extended.setUnderlineStyle(UnderlineStyle.NONE);
+    attr.extended.setUnderlineColor(attr.extended.getUnderlineColor() & ((Attributes.CM_MASK | Attributes.RGB_MASK) ^ -1));
+    attr.updateExtended();
+  }
+
+  /**
+   * CSI Pm m  Character Attributes (SGR).
+   */
+  bool charAttributes(Params params) {
+    // Optimize a single SGR0.
+    if (params.length == 1 && params.params[0] == 0) {
+      this._processSGR0(this._curAttrData);
+      return true;
+    }
+
+    int l = params.length;
+    int p = 0;
+    AttributeData attr = this._curAttrData;
+    int colorMask = (Attributes.CM_MASK | Attributes.RGB_MASK) ^ -1;
+
+    for (int i = 0; i < l; i++) {
+      p = params.params[i];
+      if (p >= 30 && p <= 37) {
+        // fg color 8
+        attr.fg &= colorMask;
+        attr.fg |= Attributes.CM_P16 | (p - 30);
+      } else if (p >= 40 && p <= 47) {
+        // bg color 8
+        attr.bg &= colorMask;
+        attr.bg |= Attributes.CM_P16 | (p - 40);
+      } else if (p >= 90 && p <= 97) {
+        // fg color 16
+        attr.fg &= colorMask;
+        attr.fg |= Attributes.CM_P16 | (p - 90) | 8;
+      } else if (p >= 100 && p <= 107) {
+        // bg color 16
+        attr.bg &= colorMask;
+        attr.bg |= Attributes.CM_P16 | (p - 100) | 8;
+      } else if (p == 0) {
+        // default
+        this._processSGR0(attr);
+      } else if (p == 1) {
+        // bold text
+        attr.fg |= FgFlags.BOLD;
+      } else if (p == 3) {
+        // italic text
+        attr.bg |= BgFlags.ITALIC;
+      } else if (p == 4) {
+        // underlined text
+        attr.fg |= FgFlags.UNDERLINE;
+        int style = UnderlineStyle.SINGLE;
+        if (params.hasSubParams(i)) {
+          Int32Array? sub = params.getSubParams(i);
+          if (sub != null) {
+            style = sub[0];
+          }
+        }
+        this._processUnderline(style, attr);
+      } else if (p == 5) {
+        // blink
+        attr.fg |= FgFlags.BLINK;
+      } else if (p == 7) {
+        // inverse and positive
+        // test with: echo -e '\e[31m\e[42mhello\e[7mworld\e[27mhi\e[m'
+        attr.fg |= FgFlags.INVERSE;
+      } else if (p == 8) {
+        // invisible
+        attr.fg |= FgFlags.INVISIBLE;
+      } else if (p == 9) {
+        // strikethrough
+        attr.fg |= FgFlags.STRIKETHROUGH;
+      } else if (p == 2) {
+        // dimmed text
+        attr.bg |= BgFlags.DIM;
+      } else if (p == 21) {
+        // double underline
+        this._processUnderline(UnderlineStyle.DOUBLE, attr);
+      } else if (p == 22) {
+        // not bold nor faint
+        attr.fg &= FgFlags.BOLD ^ -1;
+        attr.bg &= BgFlags.DIM ^ -1;
+      } else if (p == 23) {
+        // not italic
+        attr.bg &= BgFlags.ITALIC ^ -1;
+      } else if (p == 24) {
+        // not underlined
+        attr.fg &= FgFlags.UNDERLINE ^ -1;
+        this._processUnderline(UnderlineStyle.NONE, attr);
+      } else if (p == 25) {
+        // not blink
+        attr.fg &= FgFlags.BLINK ^ -1;
+      } else if (p == 27) {
+        // not inverse
+        attr.fg &= FgFlags.INVERSE ^ -1;
+      } else if (p == 28) {
+        // not invisible
+        attr.fg &= FgFlags.INVISIBLE ^ -1;
+      } else if (p == 29) {
+        // not strikethrough
+        attr.fg &= FgFlags.STRIKETHROUGH ^ -1;
+      } else if (p == 39) {
+        // reset fg
+        attr.fg &= colorMask;
+        attr.fg |= DEFAULT_ATTR_DATA.fg & Attributes.RGB_MASK;
+      } else if (p == 49) {
+        // reset bg
+        attr.bg &= colorMask;
+        attr.bg |= DEFAULT_ATTR_DATA.bg & Attributes.RGB_MASK;
+      } else if (p == 38 || p == 48 || p == 58) {
+        // fg color 256 and RGB
+        i += this._extractColor(params, i, attr);
+      } else if (p == 53) {
+        // overline
+        attr.bg |= BgFlags.OVERLINE;
+      } else if (p == 55) {
+        // not overline
+        attr.bg &= BgFlags.OVERLINE ^ -1;
+      } else if (p == 221 && _optDefaultTrue(this._optionsService.rawOptions.vtExtensions, "kittySgrBoldFaintControl")) {
+        // not bold (kitty extension)
+        attr.fg &= FgFlags.BOLD ^ -1;
+      } else if (p == 222 && _optDefaultTrue(this._optionsService.rawOptions.vtExtensions, "kittySgrBoldFaintControl")) {
+        // not faint (kitty extension)
+        attr.bg &= BgFlags.DIM ^ -1;
+      } else if (p == 59) {
+        attr.extended = attr.extended.clone();
+        attr.extended.setUnderlineColor(-1);
+        attr.updateExtended();
+      } else {
+        this._logService.debug("Unknown SGR attribute: %d.", p as JsValue);
+      }
+    }
+    return true;
+  }
+
+  /**
+   * CSI Ps n  Device Status Report (DSR).
+   */
+  bool deviceStatus(Params params) {
+    int p = params.params[0];
+    if (p == 5) {
+      // status report
+      this._coreService.triggerDataEvent(C0.ESC + "[0n");
+    } else if (p == 6) {
+      // cursor position
+      int y = this._activeBuffer.y + 1;
+      int x = this._activeBuffer.x + 1;
+      this._coreService.triggerDataEvent(C0.ESC + "[" + y + ";" + x + "R");
+    }
+    return true;
+  }
+
+  // CSI ? Ps n  Device Status Report (DSR, DEC-specific).
+  bool deviceStatusPrivate(Params params) {
+    // modern xterm doesnt seem to
+    // respond to any of these except ?6, 6, and 5
+    int p = params.params[0];
+    if (p == 6) {
+      // cursor position
+      int y = this._activeBuffer.y + 1;
+      int x = this._activeBuffer.x + 1;
+      this._coreService.triggerDataEvent(C0.ESC + "[?" + y + ";" + x + "R");
+    } else if (p == 996) {
+      // color scheme query
+      if (_optDefaultTrue(this._optionsService.rawOptions.vtExtensions, "colorSchemeQuery")) {
+        this._onRequestColorSchemeQuery.fire();
+      }
+    }
+    // 15 (printer), 25 (UDK), 26 (keyboard), 53 (locator): no reply
+    return true;
+  }
+
+  /**
+   * CSI ! p   Soft terminal reset (DECSTR).
+   */
+  bool softReset(Params params) {
+    this._coreService.isCursorHidden = false;
+    this._onRequestSyncScrollBar.fire();
+    this._activeBuffer.scrollTop = 0;
+    this._activeBuffer.scrollBottom = this._bufferService.rows - 1;
+    this._curAttrData = DEFAULT_ATTR_DATA.clone();
+    this._coreService.reset();
+    this._charsetService.reset();
+
+    // reset DECSC data
+    this._activeBuffer.savedX = 0;
+    this._activeBuffer.savedY = this._activeBuffer.ybase;
+    this._activeBuffer.savedCurAttrData.fg = this._curAttrData.fg;
+    this._activeBuffer.savedCurAttrData.bg = this._curAttrData.bg;
+    this._activeBuffer.savedCharset = this._charsetService.charset;
+
+    // reset DECOM
+    this._coreService.decPrivateModes.origin = false;
+    return true;
+  }
+
+  /**
+   * CSI Ps SP q  Set cursor style (DECSCUSR, VT520).
+   */
+  bool setCursorStyle(Params params) {
+    int param = if (params.length == 0) { 1 } else { params.params[0] };
+    if (param == 0) {
+      this._coreService.decPrivateModes.cursorStyle = null;
+      this._coreService.decPrivateModes.cursorBlink = null;
+    } else {
+      if (param == 1 || param == 2) {
+        this._coreService.decPrivateModes.cursorStyle = "block";
+      } else if (param == 3 || param == 4) {
+        this._coreService.decPrivateModes.cursorStyle = "underline";
+      } else if (param == 5 || param == 6) {
+        this._coreService.decPrivateModes.cursorStyle = "bar";
+      }
+      bool isBlinking = param % 2 == 1;
+      this._coreService.decPrivateModes.cursorBlink = isBlinking;
+    }
+    return true;
+  }
+
+  /**
+   * CSI Ps ; Ps r
+   *   Set Scrolling Region [top;bottom] (default = full size of win-
+   *   dow) (DECSTBM).
+   */
+  bool setScrollRegion(Params params) {
+    int top = this._p1(params, 0);
+    int bottom = 0;
+
+    if (params.length < 2) {
+      bottom = this._bufferService.rows;
+    } else {
+      bottom = params.params[1];
+      if (bottom > this._bufferService.rows || bottom == 0) {
+        bottom = this._bufferService.rows;
+      }
+    }
+
+    if (bottom > top) {
+      this._activeBuffer.scrollTop = top - 1;
+      this._activeBuffer.scrollBottom = bottom - 1;
+      this._setCursor(0, 0);
+    }
+    return true;
+  }
+
+  /**
+   * CSI Ps ; Ps ; Ps t - Various window manipulations and reports (xterm)
+   */
+  bool windowOptions(Params params) {
+    if (!paramToWindowOption(params.params[0], this._optionsService.rawOptions.windowOptions)) {
+      return true;
+    }
+    int second = if (params.length > 1) { params.params[1] } else { 0 };
+    int p = params.params[0];
+    if (p == 14) {  // GetWinSizePixels, returns CSI 4 ; height ; width t
+      if (second != 2) {
+        this._onRequestWindowsOptionsReport.fire(WindowsOptionsReportType.GET_WIN_SIZE_PIXELS);
+      }
+    } else if (p == 16) {  // GetCellSizePixels, returns CSI 6 ; height ; width t
+      this._onRequestWindowsOptionsReport.fire(WindowsOptionsReportType.GET_CELL_SIZE_PIXELS);
+    } else if (p == 18) {  // GetWinSizeChars, returns CSI 8 ; height ; width t
+      this._coreService.triggerDataEvent(C0.ESC + "[8;" + this._bufferService.rows + ";" + this._bufferService.cols + "t");
+    } else if (p == 22) {  // PushTitle
+      if (second == 0 || second == 2) {
+        this._windowTitleStack.push(this._windowTitle);
+        if (this._windowTitleStack.length > STACK_LIMIT) {
+          this._windowTitleStack.splice(0, 1);
+        }
+      }
+      if (second == 0 || second == 1) {
+        this._iconNameStack.push(this._iconName);
+        if (this._iconNameStack.length > STACK_LIMIT) {
+          this._iconNameStack.splice(0, 1);
+        }
+      }
+    } else if (p == 23) {  // PopTitle
+      if (second == 0 || second == 2) {
+        string? t = this._windowTitleStack.pop();
+        if (t != null) {
+          this.setTitle(t);
+        }
+      }
+      if (second == 0 || second == 1) {
+        string? n = this._iconNameStack.pop();
+        if (n != null) {
+          this.setIconName(n);
+        }
+      }
+    }
+    return true;
+  }
+
+  /**
+   * CSI s
+   * ESC 7
+   *   Save cursor (ANSI.SYS).
+   */
+  bool saveCursor(Params? params = null) {
+    this._activeBuffer.savedX = this._activeBuffer.x;
+    this._activeBuffer.savedY = this._activeBuffer.ybase + this._activeBuffer.y;
+    this._activeBuffer.savedCurAttrData.fg = this._curAttrData.fg;
+    this._activeBuffer.savedCurAttrData.bg = this._curAttrData.bg;
+    this._activeBuffer.savedCharset = this._charsetService.charset;
+    this._activeBuffer.savedCharsets = this._charsetService.charsets().slice(0);
+    this._activeBuffer.savedGlevel = this._charsetService.glevel;
+    this._activeBuffer.savedOriginMode = this._coreService.decPrivateModes.origin;
+    this._activeBuffer.savedWraparoundMode = this._coreService.decPrivateModes.wraparound;
+    return true;
+  }
+
+  /**
+   * CSI u
+   * ESC 8
+   *   Restore cursor (ANSI.SYS).
+   */
+  bool restoreCursor(Params? params = null) {
+    this._activeBuffer.x = this._activeBuffer.savedX;
+    this._activeBuffer.y = imax(this._activeBuffer.savedY - this._activeBuffer.ybase, 0);
+    this._curAttrData.fg = this._activeBuffer.savedCurAttrData.fg;
+    this._curAttrData.bg = this._activeBuffer.savedCurAttrData.bg;
+    for (int i = 0; i < this._activeBuffer.savedCharsets.length; i++) {
+      this._charsetService.setgCharset(i, this._activeBuffer.savedCharsets[i]);
+    }
+    this._charsetService.setgLevel(this._activeBuffer.savedGlevel);
+    this._coreService.decPrivateModes.origin = this._activeBuffer.savedOriginMode;
+    this._coreService.decPrivateModes.wraparound = this._activeBuffer.savedWraparoundMode;
+    this._restrictCursor();
+    return true;
+  }
+
+  /**
+   * OSC 2; <data> ST (set window title)
+   */
+  bool setTitle(string data) {
+    this._windowTitle = data;
+    this._onTitleChange.fire(data);
+    return true;
+  }
+
+  /**
+   * OSC 1; <data> ST
+   */
+  bool setIconName(string data) {
+    this._iconName = data;
+    return true;
+  }
+
+  /**
+   * OSC 4; <num> ; <text> ST (set ANSI color <num> to <text>)
+   */
+  bool setOrReportIndexedColor(string data) {
+    IColorRequest[] event = [];
+    string[] slots = data.split(";");
+    int k = 0;
+    while (slots.length - k > 1) {
+      string idx = slots[k];
+      string spec = slots[k + 1];
+      k += 2;
+      if (_isDigits(idx)) {
+        int index = _parseDigits(idx);
+        if (isValidColorIndex(index)) {
+          if (spec == "?") {
+            event.push(new IColorRequest(ColorRequestType.REPORT, index));
+          } else {
+            int[]? color = parseColor(spec);
+            if (color != null) {
+              event.push(new IColorRequest(ColorRequestType.SET, index, color));
+            }
+          }
+        }
+      }
+    }
+    if (event.length > 0) {
+      this._onColor.fire(event);
+    }
+    return true;
+  }
+
+  /**
+   * OSC 8 ; <params> ; <uri> ST - create hyperlink
+   * OSC 8 ; ; ST - finish hyperlink
+   */
+  bool setHyperlink(string data) {
+    int idx = data.indexOf(";");
+    if (idx == -1) {
+      // malformed sequence, just return as handled
+      return true;
+    }
+    string id = data.slice(0, idx).trim();
+    string uri = data.slice(idx + 1);
+    if (uri.length > 0) {
+      return this._createHyperlink(id, uri);
+    }
+    if (id.trim().length > 0) {
+      return false;
+    }
+    return this._finishHyperlink();
+  }
+
+  bool _createHyperlink(string params, string uri) {
+    // It's legal to open a new hyperlink without explicitly finishing the previous one
+    if (this._getCurrentLinkId() != 0) {
+      this._finishHyperlink();
+    }
+    string[] parsedParams = params.split(":");
+    string? id = null;
+    for (string e of parsedParams) {
+      if (e.startsWith("id=")) {
+        string v = e.slice(3);
+        id = if (v.length > 0) { v } else { null };
+        break;
+      }
+    }
+    this._curAttrData.extended = this._curAttrData.extended.clone();
+    this._curAttrData.extended.setUrlId(this._oscLinkService.registerLink(new IOscLinkData(id, uri)));
+    this._curAttrData.updateExtended();
+    return true;
+  }
+
+  bool _finishHyperlink() {
+    this._curAttrData.extended = this._curAttrData.extended.clone();
+    this._curAttrData.extended.setUrlId(0);
+    this._curAttrData.updateExtended();
+    return true;
+  }
+
+  /**
+   * Apply colors requests for special colors in OSC 10 | 11 | 12.
+   * Since these commands are stacking from multiple parameters,
+   * we handle them in a loop with an entry offset to `_specialColors`.
+   */
+  bool _setOrReportSpecialColor(string data, int offsetIn) {
+    int offset = offsetIn;
+    string[] slots = data.split(";");
+    for (int i = 0; i < slots.length; ++i) {
+      if (offset >= this._specialColors.length) {
+        break;
+      }
+      if (slots[i] == "?") {
+        this._onColor.fire([new IColorRequest(ColorRequestType.REPORT, this._specialColors[offset])]);
+      } else {
+        int[]? color = parseColor(slots[i]);
+        if (color != null) {
+          this._onColor.fire([new IColorRequest(ColorRequestType.SET, this._specialColors[offset], color)]);
+        }
+      }
+      ++offset;
+    }
+    return true;
+  }
+
+  /**
+   * OSC 10 ; <xcolor name>|<?> ST - set or query default foreground color
+   */
+  bool setOrReportFgColor(string data) {
+    return this._setOrReportSpecialColor(data, 0);
+  }
+
+  /**
+   * OSC 11 ; <xcolor name>|<?> ST - set or query default background color
+   */
+  bool setOrReportBgColor(string data) {
+    return this._setOrReportSpecialColor(data, 1);
+  }
+
+  /**
+   * OSC 12 ; <xcolor name>|<?> ST - set or query default cursor color
+   */
+  bool setOrReportCursorColor(string data) {
+    return this._setOrReportSpecialColor(data, 2);
+  }
+
+  /**
+   * OSC 104 ; <num> ST - restore ANSI color <num>
+   */
+  bool restoreIndexedColor(string data) {
+    if (data.length == 0) {
+      this._onColor.fire([new IColorRequest(ColorRequestType.RESTORE)]);
+      return true;
+    }
+    IColorRequest[] event = [];
+    string[] slots = data.split(";");
+    for (int i = 0; i < slots.length; ++i) {
+      if (_isDigits(slots[i])) {
+        int index = _parseDigits(slots[i]);
+        if (isValidColorIndex(index)) {
+          event.push(new IColorRequest(ColorRequestType.RESTORE, index));
+        }
+      }
+    }
+    if (event.length > 0) {
+      this._onColor.fire(event);
+    }
+    return true;
+  }
+
+  /**
+   * OSC 110 ST - restore default foreground color
+   */
+  bool restoreFgColor(string data) {
+    this._onColor.fire([new IColorRequest(ColorRequestType.RESTORE, SpecialColorIndex.FOREGROUND)]);
+    return true;
+  }
+
+  /**
+   * OSC 111 ST - restore default background color
+   */
+  bool restoreBgColor(string data) {
+    this._onColor.fire([new IColorRequest(ColorRequestType.RESTORE, SpecialColorIndex.BACKGROUND)]);
+    return true;
+  }
+
+  /**
+   * OSC 112 ST - restore default cursor color
+   */
+  bool restoreCursorColor(string data) {
+    this._onColor.fire([new IColorRequest(ColorRequestType.RESTORE, SpecialColorIndex.CURSOR)]);
+    return true;
+  }
+
+  /**
+   * ESC E
+   * C1.NEL
+   *   DEC mnemonic: NEL (https://vt100.net/docs/vt510-rm/NEL)
+   *   Moves cursor to first position on next line.
+   */
+  bool nextLine() {
+    this._activeBuffer.x = 0;
+    this.index();
+    return true;
+  }
+
+  /**
+   * ESC =
+   *   DEC mnemonic: DECKPAM (https://vt100.net/docs/vt510-rm/DECKPAM.html)
+   *   Enables the numeric keypad to send application sequences to the host.
+   */
+  bool keypadApplicationMode() {
+    this._logService.debug("Serial port requested application keypad.");
+    this._coreService.decPrivateModes.applicationKeypad = true;
+    this._onRequestSyncScrollBar.fire();
+    return true;
+  }
+
+  /**
+   * ESC >
+   *   DEC mnemonic: DECKPNM (https://vt100.net/docs/vt510-rm/DECKPNM.html)
+   *   Enables the keypad to send numeric characters to the host.
+   */
+  bool keypadNumericMode() {
+    this._logService.debug("Switching back to normal keypad.");
+    this._coreService.decPrivateModes.applicationKeypad = false;
+    this._onRequestSyncScrollBar.fire();
+    return true;
+  }
+
+  /**
+   * ESC % @
+   * ESC % G
+   *   Select default character set. UTF-8 is not supported (string are unicode anyways)
+   *   therefore ESC % G does the same.
+   */
+  bool selectDefaultCharset() {
+    this._charsetService.setgLevel(0);
+    this._charsetService.setgCharset(0, DEFAULT_CHARSET); // US (default)
+    return true;
+  }
+
+  /**
+   * ESC ( C ... ESC / C
+   *   Designate G0..G3 Character Set.
+   */
+  bool selectCharset(string collectAndFlag) {
+    if (collectAndFlag.length != 2) {
+      this.selectDefaultCharset();
+      return true;
+    }
+    string collect = collectAndFlag.slice(0, 1);
+    if (collect == "/") {
+      return true;  // TODO: Is this supported?
+    }
+    Int32Array? cs = CHARSETS.get(collectAndFlag.slice(1, 2));
+    if (cs == null) {
+      cs = DEFAULT_CHARSET;
+    }
+    this._charsetService.setgCharset(_glevel(collect), cs);
+    return true;
+  }
+
+  /**
+   * ESC D
+   * C1.IND
+   *   DEC mnemonic: IND (https://vt100.net/docs/vt510-rm/IND.html)
+   *   Moves the cursor down one line in the same column.
+   */
+  bool index() {
+    this._restrictCursor();
+    this._activeBuffer.y++;
+    if (this._activeBuffer.y == this._activeBuffer.scrollBottom + 1) {
+      this._activeBuffer.y--;
+      this._bufferService.scroll(this._eraseAttrData());
+    } else if (this._activeBuffer.y >= this._bufferService.rows) {
+      this._activeBuffer.y = this._bufferService.rows - 1;
+    }
+    this._restrictCursor();
+    return true;
+  }
+
+  /**
+   * ESC H
+   * C1.HTS
+   *   DEC mnemonic: HTS (https://vt100.net/docs/vt510-rm/HTS.html)
+   *   Sets a horizontal tab stop at the column position indicated by
+   *   the value of the active column when the terminal receives an HTS.
+   */
+  bool tabSet() {
+    this._activeBuffer.tabs.set(this._activeBuffer.x, true);
+    return true;
+  }
+
+  /**
+   * ESC M
+   * C1.RI
+   *   DEC mnemonic: HTS
+   *   Moves the cursor up one line in the same column. If the cursor is at the top margin,
+   *   the page scrolls down.
+   */
+  bool reverseIndex() {
+    this._restrictCursor();
+    if (this._activeBuffer.y == this._activeBuffer.scrollTop) {
+      // possibly move the code below to term.reverseScroll();
+      // test: echo -ne '\e[1;1H\e[44m\eM\e[0m'
+      // blankLine(true) is xterm/linux behavior
+      int scrollRegionHeight = this._activeBuffer.scrollBottom - this._activeBuffer.scrollTop;
+      this._activeBuffer.lines.shiftElements(this._activeBuffer.ybase + this._activeBuffer.y, scrollRegionHeight, 1);
+      this._activeBuffer.lines.set(this._activeBuffer.ybase + this._activeBuffer.y, this._activeBuffer.getBlankLine(this._eraseAttrData()));
+      this._dirtyRowTracker.markRangeDirty(this._activeBuffer.scrollTop, this._activeBuffer.scrollBottom);
+    } else {
+      this._activeBuffer.y--;
+      this._restrictCursor(); // quickfix to not run out of bounds
+    }
+    return true;
+  }
+
+  /**
+   * ESC c
+   *   DEC mnemonic: RIS (https://vt100.net/docs/vt510-rm/RIS.html)
+   *   Reset to initial state.
+   */
+  bool fullReset() {
+    this._parser.reset();
+    this._onRequestReset.fire();
+    return true;
+  }
+
+  void reset() {
+    this._curAttrData = DEFAULT_ATTR_DATA.clone();
+    this._eraseAttrDataInternal = DEFAULT_ATTR_DATA.clone();
+  }
+
+  /**
+   * back_color_erase feature for xterm.
+   */
+  AttributeData _eraseAttrData() {
+    this._eraseAttrDataInternal.bg &= (Attributes.CM_MASK | 0xFFFFFF) ^ -1;
+    this._eraseAttrDataInternal.bg |= this._curAttrData.bg & 0x3FFFFFF;
+    return this._eraseAttrDataInternal;
+  }
+
+  /**
+   * ESC n / ESC o / ESC | / ESC } / ESC ~
+   *   Invoke G2/G3 as GL, G3/G2/G1 as GR (GR is not supported).
+   */
+  bool setgLevel(int level) {
+    this._charsetService.setgLevel(level);
+    return true;
+  }
+
+  /**
+   * ESC # 8
+   *   DEC mnemonic: DECALN (https://vt100.net/docs/vt510-rm/DECALN.html)
+   *   This control function fills the complete screen area with
+   *   a test pattern (E) used for adjusting screen alignment.
+   */
+  bool screenAlignmentPattern() {
+    // prepare cell data
+    CellData cell = new CellData();
+    cell.content = (1 << Content.WIDTH_SHIFT) | 69; // 'E'
+    cell.fg = this._curAttrData.fg;
+    cell.bg = this._curAttrData.bg;
+
+    this._setCursor(0, 0);
+    for (int yOffset = 0; yOffset < this._bufferService.rows; ++yOffset) {
+      int row = this._activeBuffer.ybase + this._activeBuffer.y + yOffset;
+      BufferLine? line = this._activeBuffer.lines.get(row);
+      if (line != null) {
+        line.fill(cell);
+        line.isWrapped = false;
+      }
+    }
+    this._dirtyRowTracker.markAllDirty();
+    this._setCursor(0, 0);
+    return true;
+  }
+
+  /**
+   * DCS $ q Pt ST
+   *   DECRQSS (https://vt100.net/docs/vt510-rm/DECRQSS.html)
+   *   Request Status String (DECRQSS), VT420 and up.
+   */
+  bool requestStatusString(string data, Params params) {
+    func(string)->bool f = (string s) => {
+      this._coreService.triggerDataEvent(C0.ESC + s + C0.ESC + "\\");
+      return true;
+    };
+
+    // access helpers
+    Buffer b = this._bufferService.buffer();
+    TerminalOptions opts = this._optionsService.rawOptions;
+
+    if (data == "\"q") {
+      return f("P1$r" + (if (this._curAttrData.isProtected() != 0) { 1 } else { 0 }) + "\"q");
+    }
+    if (data == "\"p") {
+      return f("P1$r61;1\"p");
+    }
+    if (data == "r") {
+      return f("P1$r" + (b.scrollTop + 1) + ";" + (b.scrollBottom + 1) + "r");
+    }
+    if (data == "m") {
+      // TODO: report real settings instead of 0m
+      return f("P1$r0m");
+    }
+    if (data == " q") {
+      // STYLES = { block: 2, underline: 4, bar: 6 }; unknown style reports NaN as upstream
+      int blink = if (opts.cursorBlink) { 1 } else { 0 };
+      string style = match (opts.cursorStyle) {
+        "block" => "" + (2 - blink),
+        "underline" => "" + (4 - blink),
+        "bar" => "" + (6 - blink),
+        _ => "NaN"
+      };
+      return f("P1$r" + style + " q");
+    }
+    return f("P0$r");
+  }
+
+  void markRangeDirty(int y1, int y2) {
+    this._dirtyRowTracker.markRangeDirty(y1, y2);
+  }
+
+  /**
+   * CSI = flags ; mode u - Set kitty keyboard protocol flags.
+   */
+  bool kittyKeyboardSet(Params params) {
+    if (!_opt(this._optionsService.rawOptions.vtExtensions, "kittyKeyboard")) {
+      return true;
+    }
+    int flags = params.params[0];
+    int mode = if (params.length > 1) { this._p1(params, 1) } else { 1 };
+    IKittyKeyboardState state = this._coreService.kittyKeyboard;
+    if (mode == 1) { // Set all flags
+      state.flags = flags;
+    } else if (mode == 2) { // Set only specified flags (OR)
+      state.flags |= flags;
+    } else if (mode == 3) { // Reset only specified flags (AND NOT)
+      state.flags &= flags ^ -1;
+    }
+    return true;
+  }
+
+  /**
+   * CSI ? u - Query kitty keyboard protocol flags.
+   */
+  bool kittyKeyboardQuery(Params params) {
+    if (!_opt(this._optionsService.rawOptions.vtExtensions, "kittyKeyboard")) {
+      return true;
+    }
+    int flags = this._coreService.kittyKeyboard.flags;
+    this._coreService.triggerDataEvent(C0.ESC + "[?" + flags + "u");
+    return true;
+  }
+
+  /**
+   * CSI > flags u - Push kitty keyboard flags onto stack.
+   */
+  bool kittyKeyboardPush(Params params) {
+    if (!_opt(this._optionsService.rawOptions.vtExtensions, "kittyKeyboard")) {
+      return true;
+    }
+    int flags = params.params[0];
+    IKittyKeyboardState state = this._coreService.kittyKeyboard;
+    bool isAlt = this._bufferService.buffer() == this._bufferService.buffers.alt();
+    int[] stack = if (isAlt) { state.altStack } else { state.mainStack };
+    if (stack.length >= 16) {
+      stack.splice(0, 1);
+    }
+    stack.push(state.flags);
+    state.flags = flags;
+    return true;
+  }
+
+  /**
+   * CSI < count u - Pop kitty keyboard flags from stack.
+   */
+  bool kittyKeyboardPop(Params params) {
+    if (!_opt(this._optionsService.rawOptions.vtExtensions, "kittyKeyboard")) {
+      return true;
+    }
+    int count = imax(1, this._p1(params, 0));
+    IKittyKeyboardState state = this._coreService.kittyKeyboard;
+    bool isAlt = this._bufferService.buffer() == this._bufferService.buffers.alt();
+    int[] stack = if (isAlt) { state.altStack } else { state.mainStack };
+    for (int i = 0; i < count && stack.length > 0; i++) {
+      int? v = stack.pop();
+      if (v != null) {
+        state.flags = v;
+      }
+    }
+    if (stack.length == 0 && count > 0) {
+      state.flags = 0;
+    }
+    return true;
+  }
+}
+
+/** Small accessor so requestMode reads decPrivateModes like upstream's `dm` local. */
+class IDecPrivateModesRef {
+  CoreService _cs;
+  init(CoreService cs) {
+    this._cs = cs;
+  }
+  IDecPrivateModes m() {
+    return this._cs.decPrivateModes;
+  }
+}
+
+JsValue _payloadToJs(string|bool|null v) {
+  if (v == null) {
+    return null;
+  }
+  if (v is string) {
+    return v as JsValue;
+  }
+  return v as JsValue;
+}
+
+/**
+ * Tracks the rows that were changed while parsing (upstream IDirtyRowTracker / DirtyRowTracker).
+ */
+export class DirtyRowTracker {
+  int start = 0;
+  int end = 0;
+  BufferService _bufferService;
+
+  init(BufferService bufferService) {
+    this._bufferService = bufferService;
+    this.clearRange();
+  }
+
+  void clearRange() {
+    this.start = this._bufferService.buffer().y;
+    this.end = this._bufferService.buffer().y;
+  }
+
+  void markDirty(int y) {
+    if (y < this.start) {
+      this.start = y;
+    } else if (y > this.end) {
+      this.end = y;
+    }
+  }
+
+  void markRangeDirty(int y1In, int y2In) {
+    int y1 = y1In;
+    int y2 = y2In;
+    if (y1 > y2) {
+      int temp = y1;
+      y1 = y2;
+      y2 = temp;
+    }
+    if (y1 < this.start) {
+      this.start = y1;
+    }
+    if (y2 > this.end) {
+      this.end = y2;
+    }
+  }
+
+  void markAllDirty() {
+    this.markRangeDirty(0, this._bufferService.rows - 1);
+  }
+}
+
+export bool isValidColorIndex(int value) {
+  return 0 <= value && value < 256;
+}

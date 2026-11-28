@@ -1,0 +1,18 @@
+# npm delivery (`node scripts/build.mjs`): one file per entry, ESM plus a CJS copy.
+#   dist/xterm-headless.js, dist/xterm-headless.cjs, dist/types/xterm-headless.d.ts
+# More entries (browser `xterm`, addons) go in [delivery.entries] with their own name; list them in
+# `select` and in the cjs output's `entries`. lilscript.toml stays the package manifest.
+[delivery]
+mode = "single"
+directory = "."
+select = ["xterm-headless", "xterm"]
+entry_names = "[name].js"
+[delivery.entries]
+xterm-headless = "src/entries/headless.lil"
+xterm = "src/entries/browser.lil"
+[[delivery.also]]
+name = "cjs"
+entries = ["xterm-headless", "xterm"]
+format = "cjs"
+es_module_marker = "always"
+entry_names = "[name].cjs"

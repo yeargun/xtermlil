@@ -4,6 +4,7 @@ import { CellData } from "./CellData";
 import { CircularList, IDeleteEvent } from "../CircularList";
 import { imin, newError } from "../Host";
 
+// A class, not a struct: the JS backend cannot pass an exported struct across modules.
 export class INewLayoutResult {
   int[] layout;
   int countRemoved;

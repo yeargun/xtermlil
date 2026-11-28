@@ -1,0 +1,652 @@
+// High-DPI HTML5 Canvas 2D renderer for @itslil/xterm.
+// Uses dirty-row tracking, requestAnimationFrame coalescing, contiguous background run batching,
+// cached font strings, precomputed 256-color palette, and zero per-cell allocations.
+
+import { Buffer } from "../common/buffer/Buffer";
+import { BufferLine } from "../common/buffer/BufferLine";
+import { CellData } from "../common/buffer/CellData";
+import { Attributes, FgFlags, BgFlags, UnderlineStyle } from "../common/buffer/Constants";
+import { TerminalOptions } from "../common/services/OptionsService";
+import { CoreService } from "../common/services/CoreService";
+import { imin, imax, interval, cancelInterval } from "../common/Host";
+import { DomCanvas, DomCtx2D, DomElement, DomTextMetrics, getDevicePixelRatio, scheduleRaf, cancelRaf } from "./Dom";
+import { TerminalPalette, rgbIntToCss } from "./Theme";
+import { SelectionModel } from "./Selection";
+
+export enum CursorStyleKind { Block, Underline, Bar }
+export enum CursorInactiveKind { Outline, Block, Bar, Underline, None }
+
+export CursorStyleKind parseCursorStyle(string s) {
+  if (s == "bar") {
+    return CursorStyleKind.Bar;
+  }
+  if (s == "underline") {
+    return CursorStyleKind.Underline;
+  }
+  return CursorStyleKind.Block;
+}
+
+export CursorInactiveKind parseCursorInactiveStyle(string s) {
+  if (s == "block") {
+    return CursorInactiveKind.Block;
+  }
+  if (s == "bar") {
+    return CursorInactiveKind.Bar;
+  }
+  if (s == "underline") {
+    return CursorInactiveKind.Underline;
+  }
+  if (s == "none") {
+    return CursorInactiveKind.None;
+  }
+  return CursorInactiveKind.Outline;
+}
+
+string _fontWeightStr(JsValue w, string fallback) {
+  if (typeof w == "string") {
+    return w as string;
+  }
+  if (typeof w == "number") {
+    return `${(w as float).toInt()}`;
+  }
+  return fallback;
+}
+
+export class CanvasRenderer {
+  DomCanvas canvas;
+  DomCanvas linkCanvas;
+  DomCtx2D ctx;
+  DomElement screenEl;
+  DomElement scrollbarEl;
+  DomElement sliderEl;
+
+  // Measured character cell dimensions (CSS pixels).
+  float cellWidth = 8.0;
+  int cellHeight = 16;
+  float baselineOffset = 12.0;
+  float dpr = 1.0;
+  int cssWidth = 0;
+  int cssHeight = 0;
+  int cols = 80;
+  int rows = 24;
+
+  // Cached font strings (recomputed only when font options change).
+  string _fontNormal = "";
+  string _fontBold = "";
+  string _fontItalic = "";
+  string _fontBoldItalic = "";
+
+  // Dirty row state (1 = dirty, 0 = clean).
+  Uint8Array _dirtyRows = new Uint8Array(24);
+  bool _allDirty = true;
+  int _rafId = 0;
+  bool _disposed = false;
+
+  // Cursor state.
+  bool focused = false;
+  bool _cursorBlinkVisible = true;
+  JsValue? _blinkTimer = null;
+  int _lastCursorRow = -1;
+  int _lastCursorCol = -1;
+
+  // Hoisted scratch cell to avoid allocation in the render loop.
+  CellData _cell = new CellData();
+
+  // Callback set by BrowserTerminal to run the actual flush.
+  func()->void _flushCallback = () => {};
+
+  init(DomCanvas canvas, DomCanvas linkCanvas, DomElement screenEl, DomElement scrollbarEl, DomElement sliderEl) {
+    this.canvas = canvas;
+    this.linkCanvas = linkCanvas;
+    this.screenEl = screenEl;
+    this.scrollbarEl = scrollbarEl;
+    this.sliderEl = sliderEl;
+    this.ctx = canvas.getContext("2d", object { alpha: true }) as JsValue as DomCtx2D;
+    this.dpr = getDevicePixelRatio();
+  }
+
+  void setFlushCallback(func()->void cb) {
+    this._flushCallback = cb;
+  }
+
+  void dispose() {
+    this._disposed = true;
+    this._stopBlinkTimer();
+    if (this._rafId != 0) {
+      cancelRaf(this._rafId);
+      this._rafId = 0;
+    }
+  }
+
+  void updateFont(TerminalOptions opts) {
+    float sz = if (opts.fontSize > 1.0) { opts.fontSize } else { 14.0 };
+    string fam = if (opts.fontFamily.length > 0) { opts.fontFamily } else { "monospace" };
+    string fw = _fontWeightStr(opts.fontWeight, "normal");
+    string fwb = _fontWeightStr(opts.fontWeightBold, "bold");
+    this._fontNormal = `${fw} ${sz}px ${fam}`;
+    this._fontBold = `${fwb} ${sz}px ${fam}`;
+    this._fontItalic = `italic ${fw} ${sz}px ${fam}`;
+    this._fontBoldItalic = `italic ${fwb} ${sz}px ${fam}`;
+
+    this.dpr = getDevicePixelRatio();
+    this.ctx.font = this._fontNormal;
+    DomTextMetrics m = this.ctx.measureText("mmmmmmmmmm");
+    float avg = m.width / 10.0;
+    if (!(avg > 2.0)) {
+      avg = sz * 0.6;
+    }
+    // Snap cell width to device pixel grid to prevent subpixel gaps between adjacent backgrounds.
+    float rawW = avg + opts.letterSpacing;
+    float snappedW = (rawW * this.dpr).round() / this.dpr;
+    this.cellWidth = if (snappedW > 2.0) { snappedW } else { 2.0 };
+
+    float lh = if (opts.lineHeight >= 1.0) { opts.lineHeight } else { 1.0 };
+    float ascent = sz * 0.82;
+    float descent = sz * 0.22;
+    if (typeof m.fontBoundingBoxAscent == "number" && typeof m.fontBoundingBoxDescent == "number") {
+      float fa = m.fontBoundingBoxAscent as float;
+      float fd = m.fontBoundingBoxDescent as float;
+      if (fa + fd > sz * 0.5) {
+        ascent = fa;
+        descent = fd;
+      }
+    }
+    int baseH = (ascent + descent).ceil().toInt();
+    if (baseH < sz.ceil().toInt()) {
+      baseH = (sz * 1.2).ceil().toInt();
+    }
+    int scaledH = (baseH * lh).round().toInt();
+    this.cellHeight = imax(8, scaledH);
+    float extraLeading = (this.cellHeight - (ascent + descent)) * 0.5;
+    this.baselineOffset = (extraLeading + ascent).round();
+  }
+
+  void resize(int cols, int rows) {
+    this.cols = imax(1, cols);
+    this.rows = imax(1, rows);
+    this.dpr = getDevicePixelRatio();
+    this.cssWidth = (this.cols * this.cellWidth).ceil().toInt();
+    this.cssHeight = this.rows * this.cellHeight;
+
+    int backingW = (this.cssWidth * this.dpr).round().toInt();
+    int backingH = (this.cssHeight * this.dpr).round().toInt();
+    if (this.canvas.width != backingW || this.canvas.height != backingH) {
+      this.canvas.width = backingW;
+      this.canvas.height = backingH;
+    }
+    if (this.linkCanvas.width != backingW || this.linkCanvas.height != backingH) {
+      this.linkCanvas.width = backingW;
+      this.linkCanvas.height = backingH;
+    }
+    string wPx = `${this.cssWidth}px`;
+    string hPx = `${this.cssHeight}px`;
+    this.screenEl.style.width = wPx;
+    this.screenEl.style.height = hPx;
+    this.canvas.style.width = wPx;
+    this.canvas.style.height = hPx;
+    this.linkCanvas.style.width = wPx;
+    this.linkCanvas.style.height = hPx;
+
+    this._dirtyRows = new Uint8Array(this.rows);
+    this._allDirty = true;
+    this.scheduleRender();
+  }
+
+  void markRowsDirty(int start, int end) {
+    if (this._allDirty) {
+      this.scheduleRender();
+      return;
+    }
+    int s = imax(0, start);
+    int e = imin(this.rows - 1, end);
+    for (int r = s; r <= e; r++) {
+      this._dirtyRows[r] = 1;
+    }
+    this.scheduleRender();
+  }
+
+  void markAllDirty() {
+    this._allDirty = true;
+    this.scheduleRender();
+  }
+
+  void scheduleRender() {
+    if (this._disposed || this._rafId != 0) {
+      return;
+    }
+    CanvasRenderer self = this;
+    this._rafId = scheduleRaf((float _ts) => {
+      self._rafId = 0;
+      if (!self._disposed) {
+        self._flushCallback();
+      }
+    });
+  }
+
+  void setFocused(bool isFocused, bool blinkEnabled, int blinkDuration) {
+    this.focused = isFocused;
+    this._cursorBlinkVisible = true;
+    this._updateBlinkTimer(blinkEnabled, blinkDuration);
+    if (this._lastCursorRow >= 0 && this._lastCursorRow < this.rows) {
+      this.markRowsDirty(this._lastCursorRow, this._lastCursorRow);
+    } else {
+      this.markAllDirty();
+    }
+  }
+
+  void resetBlink(bool blinkEnabled, int blinkDuration) {
+    this._cursorBlinkVisible = true;
+    this._updateBlinkTimer(blinkEnabled, blinkDuration);
+  }
+
+  void _stopBlinkTimer() {
+    JsValue? t = this._blinkTimer;
+    if (t != null) {
+      cancelInterval(t);
+      this._blinkTimer = null;
+    }
+  }
+
+  void _updateBlinkTimer(bool blinkEnabled, int blinkDuration) {
+    this._stopBlinkTimer();
+    if (!blinkEnabled || !this.focused || this._disposed) {
+      return;
+    }
+    float ms = if (blinkDuration > 0) { blinkDuration } else { 530.0 };
+    CanvasRenderer self = this;
+    this._blinkTimer = interval(() => {
+      self._cursorBlinkVisible = !self._cursorBlinkVisible;
+      if (self._lastCursorRow >= 0 && self._lastCursorRow < self.rows) {
+        self.markRowsDirty(self._lastCursorRow, self._lastCursorRow);
+      }
+    }, ms);
+  }
+
+  void updateScrollbar(Buffer buffer, TerminalPalette palette) {
+    int totalLines = buffer.ybase + this.rows;
+    if (buffer.ybase <= 0 || this.cssHeight <= 0) {
+      this.scrollbarEl.classList.add("xterm-invisible");
+      this.scrollbarEl.classList.remove("xterm-visible");
+      this.scrollbarEl.style.height = `${this.cssHeight}px`;
+      this.sliderEl.style.height = `${this.cssHeight}px`;
+      this.sliderEl.style.transform = "translate3d(0px, 0px, 0px)";
+      return;
+    }
+    this.scrollbarEl.classList.remove("xterm-invisible");
+    this.scrollbarEl.classList.add("xterm-visible");
+    this.scrollbarEl.style.height = `${this.cssHeight}px`;
+    float ratio = this.rows / (totalLines * 1.0);
+    int sliderH = imax(20, (this.cssHeight * ratio).round().toInt());
+    int maxTop = imax(0, this.cssHeight - sliderH);
+    float scrollFrac = buffer.ydisp / (buffer.ybase * 1.0);
+    int sliderTop = (maxTop * scrollFrac).round().toInt();
+    this.sliderEl.style.height = `${sliderH}px`;
+    this.sliderEl.style.transform = `translate3d(0px, ${sliderTop}px, 0px)`;
+    this.sliderEl.style.backgroundColor = palette.scrollbarSliderBackground;
+  }
+
+  // Renders all dirty rows in a single frame.
+  void render(Buffer buffer, CoreService coreService, TerminalOptions opts, TerminalPalette palette, SelectionModel selection) {
+    if (this._disposed || this.cssWidth <= 0 || this.cssHeight <= 0) {
+      return;
+    }
+    float currentDpr = getDevicePixelRatio();
+    if (currentDpr != this.dpr) {
+      this.updateFont(opts);
+      this.resize(this.cols, this.rows);
+    }
+
+    int cursorAbsY = buffer.ybase + buffer.y;
+    int cursorRow = cursorAbsY - buffer.ydisp;
+    int cursorCol = imin(buffer.x, this.cols - 1);
+    bool showCursor = !coreService.isCursorHidden && cursorRow >= 0 && cursorRow < this.rows;
+
+    // If cursor moved since last frame, mark old and new cursor rows dirty.
+    if (cursorRow != this._lastCursorRow || cursorCol != this._lastCursorCol) {
+      if (this._lastCursorRow >= 0 && this._lastCursorRow < this.rows) {
+        this._dirtyRows[this._lastCursorRow] = 1;
+      }
+      if (cursorRow >= 0 && cursorRow < this.rows) {
+        this._dirtyRows[cursorRow] = 1;
+      }
+      this._lastCursorRow = cursorRow;
+      this._lastCursorCol = cursorCol;
+    }
+
+    DomCtx2D ctx = this.ctx;
+    ctx.setTransform(this.dpr, 0.0, 0.0, this.dpr, 0.0, 0.0);
+    ctx.textBaseline = "alphabetic";
+    ctx.textAlign = "left";
+
+    string? decStyle = coreService.decPrivateModes.cursorStyle;
+    CursorStyleKind cStyle = parseCursorStyle(decStyle ?? opts.cursorStyle);
+    CursorInactiveKind cInactive = parseCursorInactiveStyle(opts.cursorInactiveStyle);
+
+    bool drawAll = this._allDirty;
+    this._allDirty = false;
+    for (int r = 0; r < this.rows; r++) {
+      if (drawAll || this._dirtyRows[r] != 0) {
+        this._dirtyRows[r] = 0;
+        this._renderRow(r, buffer, opts, palette, selection, showCursor && r == cursorRow, cursorCol, cStyle, cInactive);
+      }
+    }
+    this.updateScrollbar(buffer, palette);
+  }
+
+  string _resolveFg(CellData cell, TerminalPalette palette, bool drawBoldBright) {
+    int mode = cell.getFgColorMode();
+    if (mode == Attributes.CM_DEFAULT) {
+      return palette.foreground;
+    }
+    if (mode == Attributes.CM_P16) {
+      int idx = cell.fg & Attributes.PCOLOR_MASK;
+      if (drawBoldBright && cell.isBold() != 0 && idx < 8) {
+        idx = idx + 8;
+      }
+      return palette.colorAt(idx);
+    }
+    if (mode == Attributes.CM_P256) {
+      return palette.colorAt(cell.fg & Attributes.PCOLOR_MASK);
+    }
+    return rgbIntToCss(cell.fg & Attributes.RGB_MASK);
+  }
+
+  string _resolveBg(CellData cell, TerminalPalette palette) {
+    int mode = cell.getBgColorMode();
+    if (mode == Attributes.CM_DEFAULT) {
+      return palette.background;
+    }
+    if (mode == Attributes.CM_P16 || mode == Attributes.CM_P256) {
+      return palette.colorAt(cell.bg & Attributes.PCOLOR_MASK);
+    }
+    return rgbIntToCss(cell.bg & Attributes.RGB_MASK);
+  }
+
+  string _resolveUnderlineColor(CellData cell, string fgCss, TerminalPalette palette) {
+    if (cell.isUnderlineColorDefault()) {
+      return fgCss;
+    }
+    if (cell.isUnderlineColorRGB()) {
+      return rgbIntToCss(cell.getUnderlineColor());
+    }
+    return palette.colorAt(cell.getUnderlineColor());
+  }
+
+  void _renderRow(
+    int row,
+    Buffer buffer,
+    TerminalOptions opts,
+    TerminalPalette palette,
+    SelectionModel selection,
+    bool hasCursorOnRow,
+    int cursorCol,
+    CursorStyleKind cStyle,
+    CursorInactiveKind cInactive
+  ) {
+    DomCtx2D ctx = this.ctx;
+    int bufRow = buffer.ydisp + row;
+    float y = row * this.cellHeight;
+    float cw = this.cellWidth;
+    float ch = this.cellHeight;
+
+    // Clear row background
+    if (opts.allowTransparency) {
+      ctx.clearRect(0.0, y, this.cssWidth, ch);
+    } else {
+      ctx.fillStyle = palette.background;
+      ctx.fillRect(0.0, y, this.cssWidth, ch);
+    }
+
+    BufferLine? line = buffer.lines.get(bufRow);
+    if (line != null) {
+      int maxCol = imin(this.cols, line.length);
+      bool rowHasSel = selection.hasSelectionOnRow(bufRow);
+      bool drawBoldBright = opts.drawBoldTextInBrightColors;
+      CellData cell = this._cell;
+
+      // Pass 1: Batched cell backgrounds (merge contiguous runs of the same background color).
+      string runBg = "";
+      int runStart = -1;
+      for (int c = 0; c < maxCol; c++) {
+        line.loadCell(c, cell);
+        bool inv = cell.isInverse() != 0;
+        bool hasNonDefaultBg = inv || !cell.isBgDefault();
+        string cellBg = "";
+        if (hasNonDefaultBg) {
+          cellBg = if (inv) { this._resolveFg(cell, palette, drawBoldBright) } else { this._resolveBg(cell, palette) };
+        }
+        if (cellBg != runBg) {
+          if (runBg.length > 0 && runStart >= 0) {
+            ctx.fillStyle = runBg;
+            ctx.fillRect(runStart * cw, y, (c - runStart) * cw, ch);
+          }
+          runBg = cellBg;
+          runStart = c;
+        }
+      }
+      if (runBg.length > 0 && runStart >= 0) {
+        ctx.fillStyle = runBg;
+        ctx.fillRect(runStart * cw, y, (maxCol - runStart) * cw, ch);
+      }
+
+      // Selection highlight overlay on this row (single rect for the selected span).
+      if (rowHasSel) {
+        int selS = if (bufRow == selection.startRow) { imax(0, selection.startCol) } else { 0 };
+        int selE = if (bufRow == selection.endRow) { imin(this.cols, selection.endCol) } else { this.cols };
+        if (selE > selS) {
+          ctx.fillStyle = if (this.focused) { palette.selectionBackground } else { palette.selectionInactiveBackground };
+          ctx.fillRect(selS * cw, y, (selE - selS) * cw, ch);
+        }
+      }
+
+      // Pass 2: Text glyphs and text decorations (underline, overline, strikethrough).
+      string activeFont = "";
+      string activeFill = "";
+      float activeAlpha = 1.0;
+      float baseY = y + this.baselineOffset;
+
+      for (int c = 0; c < maxCol; c++) {
+        line.loadCell(c, cell);
+        int width = cell.getWidth();
+        if (width == 0) {
+          continue;
+        }
+        bool isSelected = rowHasSel && selection.isCellSelected(c, bufRow);
+        bool inv = cell.isInverse() != 0;
+        string fgCss = if (isSelected && palette.selectionForeground.length > 0) {
+          palette.selectionForeground
+        } else {
+          if (inv) { this._resolveBg(cell, palette) } else { this._resolveFg(cell, palette, drawBoldBright) }
+        };
+
+        float x = c * cw;
+        float spanW = width * cw;
+        bool dim = cell.isDim() != 0;
+        float targetAlpha = if (dim) { 0.5 } else { 1.0 };
+
+        if (cell.isInvisible() == 0) {
+          string chStr = cell.getChars();
+          if (chStr.length > 0 && chStr != " ") {
+            bool bold = cell.isBold() != 0;
+            bool italic = cell.isItalic() != 0;
+            string wantFont = if (bold && italic) {
+              this._fontBoldItalic
+            } else {
+              if (bold) { this._fontBold } else { if (italic) { this._fontItalic } else { this._fontNormal } }
+            };
+            if (wantFont != activeFont) {
+              ctx.font = wantFont;
+              activeFont = wantFont;
+            }
+            if (fgCss != activeFill) {
+              ctx.fillStyle = fgCss;
+              activeFill = fgCss;
+            }
+            if (targetAlpha != activeAlpha) {
+              ctx.globalAlpha = targetAlpha;
+              activeAlpha = targetAlpha;
+            }
+            ctx.fillText(chStr, x, baseY);
+          }
+        }
+
+        // Decorations: underline, overline, strikethrough.
+        int uStyle = cell.getUnderlineStyle();
+        if (uStyle != UnderlineStyle.NONE) {
+          string uColor = this._resolveUnderlineColor(cell, fgCss, palette);
+          if (targetAlpha != activeAlpha) {
+            ctx.globalAlpha = targetAlpha;
+            activeAlpha = targetAlpha;
+          }
+          this._drawUnderline(ctx, uStyle, uColor, x, y, spanW, ch);
+          activeFill = "";
+        }
+        if (cell.isOverline() != 0) {
+          if (fgCss != activeFill) {
+            ctx.fillStyle = fgCss;
+            activeFill = fgCss;
+          }
+          if (targetAlpha != activeAlpha) {
+            ctx.globalAlpha = targetAlpha;
+            activeAlpha = targetAlpha;
+          }
+          ctx.fillRect(x, y, spanW, 1.0);
+        }
+        if (cell.isStrikethrough() != 0) {
+          if (fgCss != activeFill) {
+            ctx.fillStyle = fgCss;
+            activeFill = fgCss;
+          }
+          if (targetAlpha != activeAlpha) {
+            ctx.globalAlpha = targetAlpha;
+            activeAlpha = targetAlpha;
+          }
+          ctx.fillRect(x, y + (ch * 0.5).floor(), spanW, 1.0);
+        }
+      }
+      if (activeAlpha != 1.0) {
+        ctx.globalAlpha = 1.0;
+      }
+    }
+
+    // Pass 3: Cursor
+    if (hasCursorOnRow) {
+      this._renderCursor(line, cursorCol, y, opts, palette, cStyle, cInactive);
+    }
+  }
+
+  void _drawUnderline(DomCtx2D ctx, int uStyle, string color, float x, float y, float w, float ch) {
+    float uy = y + ch - 2.0;
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = 1.0;
+    if (uStyle == UnderlineStyle.SINGLE) {
+      ctx.fillRect(x, uy, w, 1.0);
+    } else if (uStyle == UnderlineStyle.DOUBLE) {
+      ctx.fillRect(x, uy - 1.5, w, 1.0);
+      ctx.fillRect(x, uy + 0.5, w, 1.0);
+    } else if (uStyle == UnderlineStyle.DOTTED) {
+      ctx.save();
+      ctx.setLineDash([1.0, 2.0] as JsValue);
+      ctx.beginPath();
+      ctx.moveTo(x, uy + 0.5);
+      ctx.lineTo(x + w, uy + 0.5);
+      ctx.stroke();
+      ctx.restore();
+    } else if (uStyle == UnderlineStyle.DASHED) {
+      ctx.save();
+      ctx.setLineDash([4.0, 2.0] as JsValue);
+      ctx.beginPath();
+      ctx.moveTo(x, uy + 0.5);
+      ctx.lineTo(x + w, uy + 0.5);
+      ctx.stroke();
+      ctx.restore();
+    } else if (uStyle == UnderlineStyle.CURLY) {
+      float half = w * 0.5;
+      ctx.beginPath();
+      ctx.moveTo(x, uy);
+      ctx.bezierCurveTo(x + half * 0.5, uy - 2.0, x + half * 0.5, uy + 2.0, x + half, uy);
+      ctx.bezierCurveTo(x + half * 1.5, uy - 2.0, x + half * 1.5, uy + 2.0, x + w, uy);
+      ctx.stroke();
+    }
+  }
+
+  void _renderCursor(
+    BufferLine? line,
+    int cursorCol,
+    float y,
+    TerminalOptions opts,
+    TerminalPalette palette,
+    CursorStyleKind cStyle,
+    CursorInactiveKind cInactive
+  ) {
+    if (this.focused && !this._cursorBlinkVisible) {
+      return;
+    }
+    DomCtx2D ctx = this.ctx;
+    int cellW = 1;
+    string underChar = "";
+    bool underBold = false;
+    bool underItalic = false;
+    if (line != null && cursorCol < line.length) {
+      line.loadCell(cursorCol, this._cell);
+      int w = this._cell.getWidth();
+      if (w == 2) {
+        cellW = 2;
+      }
+      if (this._cell.isInvisible() == 0) {
+        underChar = this._cell.getChars();
+        underBold = this._cell.isBold() != 0;
+        underItalic = this._cell.isItalic() != 0;
+      }
+    }
+    float cx = cursorCol * this.cellWidth;
+    float cw = cellW * this.cellWidth;
+    float ch = this.cellHeight;
+    float barW = if (opts.cursorWidth >= 1) { opts.cursorWidth } else { 1.0 };
+
+    if (!this.focused) {
+      if (cInactive == CursorInactiveKind.Outline) {
+        ctx.strokeStyle = palette.cursor;
+        ctx.lineWidth = 1.0;
+        ctx.strokeRect(cx + 0.5, y + 0.5, cw - 1.0, ch - 1.0);
+      } else if (cInactive == CursorInactiveKind.Block) {
+        ctx.fillStyle = palette.cursor;
+        ctx.fillRect(cx, y, cw, ch);
+        this._drawCursorGlyph(ctx, underChar, underBold, underItalic, cx, y, palette.cursorAccent);
+      } else if (cInactive == CursorInactiveKind.Bar) {
+        ctx.fillStyle = palette.cursor;
+        ctx.fillRect(cx, y, barW, ch);
+      } else if (cInactive == CursorInactiveKind.Underline) {
+        ctx.fillStyle = palette.cursor;
+        ctx.fillRect(cx, y + ch - 2.0, cw, 2.0);
+      }
+      return;
+    }
+
+    if (cStyle == CursorStyleKind.Block) {
+      ctx.fillStyle = palette.cursor;
+      ctx.fillRect(cx, y, cw, ch);
+      this._drawCursorGlyph(ctx, underChar, underBold, underItalic, cx, y, palette.cursorAccent);
+    } else if (cStyle == CursorStyleKind.Bar) {
+      ctx.fillStyle = palette.cursor;
+      ctx.fillRect(cx, y, barW, ch);
+    } else if (cStyle == CursorStyleKind.Underline) {
+      ctx.fillStyle = palette.cursor;
+      ctx.fillRect(cx, y + ch - 2.0, cw, 2.0);
+    }
+  }
+
+  void _drawCursorGlyph(DomCtx2D ctx, string chStr, bool bold, bool italic, float cx, float y, string color) {
+    if (chStr.length == 0 || chStr == " ") {
+      return;
+    }
+    ctx.font = if (bold && italic) {
+      this._fontBoldItalic
+    } else {
+      if (bold) { this._fontBold } else { if (italic) { this._fontItalic } else { this._fontNormal } }
+    };
+    ctx.fillStyle = color;
+    ctx.fillText(chStr, cx, y + this.baselineOffset);
+  }
+}

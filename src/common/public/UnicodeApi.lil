@@ -1,0 +1,31 @@
+// Port of src/common/public/UnicodeApi.ts: the public IUnicodeHandling (published class).
+// JavaScript providers are wrapped in JsUnicodeVersionProvider.
+import { CoreTerminal } from "../CoreTerminal";
+import { JsUnicodeVersionProvider } from "../services/UnicodeService";
+import { defineAccessor } from "../Host";
+
+export class UnicodeApi {
+  CoreTerminal _core;
+  init(CoreTerminal core) {
+    this._core = core;
+  }
+
+  void register(JsValue provider) {
+    this._core.unicodeService.register(new JsUnicodeVersionProvider(provider));
+  }
+}
+export constructor UnicodeApi;
+
+JsValue unicodeProto = JS.get(UnicodeApi, "prototype");
+defineAccessor(unicodeProto, "versions", JS.method0((JsValue self) => {
+  UnicodeApi v = JS.assume(self);
+  return v._core.unicodeService.versions() as JsValue;
+}), JS.undefined());
+defineAccessor(unicodeProto, "activeVersion", JS.method0((JsValue self) => {
+  UnicodeApi v = JS.assume(self);
+  return v._core.unicodeService.activeVersion() as JsValue;
+}), JS.method1((JsValue self, JsValue version) => {
+  UnicodeApi v = JS.assume(self);
+  v._core.unicodeService.setActiveVersion(version as string);
+  return JS.undefined();
+}));

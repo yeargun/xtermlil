@@ -9,12 +9,8 @@
 import { Disposable, IDisposable, toDisposable } from "../Lifecycle";
 import { VoidEmitter } from "../Event";
 import { TimeoutTimer } from "../Async";
-import { microtask, newError } from "../Host";
+import { microtask, newError, performanceNow } from "../Host";
 
-extern class Performance {
-  float now();
-}
-extern Performance performance;
 extern JsValue Promise;
 
 // Safety watermark to avoid memory exhaustion and browser engine crash on fast data input.
@@ -50,10 +46,16 @@ export class WriteBuffer extends Disposable {
   func(func()->void)->IDisposable onWriteParsed;
 
   func(string|Uint8Array, bool?)->JsValue _action;
+  // Arguments of the scheduled _innerWrite: cancelAndSet replaces any earlier schedule, so one
+  // pair plus one prebuilt runner (no closure per schedule) behaves the same.
+  float _nextLastTime = 0;
+  bool _nextPromiseResult = true;
+  func()->void _runInnerWrite;
 
   init(func(string|Uint8Array, bool?)->JsValue action) {
     super();
     this._action = action;
+    this._runInnerWrite = () => this._innerWrite(this._nextLastTime, this._nextPromiseResult);
     this._innerWriteTimer = new TimeoutTimer();
     this._register(this._innerWriteTimer);
     this._onWriteParsed = new VoidEmitter();
@@ -210,14 +212,16 @@ export class WriteBuffer extends Disposable {
     if (this._store.isDisposed()) {
       return;
     }
-    this._innerWriteTimer.cancelAndSet(() => this._innerWrite(lastTime, promiseResult), 0);
+    this._nextLastTime = lastTime;
+    this._nextPromiseResult = promiseResult;
+    this._innerWriteTimer.cancelAndSet(this._runInnerWrite, 0);
   }
 
   void _innerWrite(float lastTime = 0, bool promiseResult = true) {
     if (this._store.isDisposed()) {
       return;
     }
-    float startTime = if (lastTime != 0) { lastTime } else { performance.now() };
+    float startTime = if (lastTime != 0) { lastTime } else { performanceNow() };
     while (this._writeBuffer.length > this._bufferOffset) {
       string|Uint8Array data = this._writeBuffer[this._bufferOffset];
       JsValue result = this._action(data, promiseResult);
@@ -235,7 +239,7 @@ export class WriteBuffer extends Disposable {
           if (this._store.isDisposed()) {
             return;
           }
-          if (performance.now() - startTime >= WRITE_TIMEOUT_MS) {
+          if (performanceNow() - startTime >= WRITE_TIMEOUT_MS) {
             this._scheduleInnerWrite(0, r);
           } else {
             this._innerWrite(startTime, r);
@@ -265,7 +269,7 @@ export class WriteBuffer extends Disposable {
         cb();
       }
 
-      if (performance.now() - startTime >= WRITE_TIMEOUT_MS) {
+      if (performanceNow() - startTime >= WRITE_TIMEOUT_MS) {
         break;
       }
     }

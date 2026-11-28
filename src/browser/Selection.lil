@@ -1,0 +1,293 @@
+// Buffer-coordinate text selection model for the browser terminal.
+// Coordinates are absolute buffer indices: (col, row) where row in [0, buffer.lines.length - 1].
+
+import { Buffer, WrappedRange } from "../common/buffer/Buffer";
+import { BufferLine } from "../common/buffer/BufferLine";
+import { VoidEmitter } from "../common/Event";
+import { IDisposable } from "../common/Lifecycle";
+import { imin, imax } from "../common/Host";
+
+export enum SelectionMode { None, Char, Word, Line }
+
+export struct SelPos {
+  int col;
+  int row;
+}
+
+bool _isWordSep(string ch, string wordSep) {
+  if (ch.length == 0 || ch == " ") {
+    return true;
+  }
+  return wordSep.indexOf(ch) >= 0;
+}
+
+export class SelectionModel {
+  bool active = false;
+  SelectionMode mode = SelectionMode.None;
+  SelPos anchor = SelPos{0, 0};
+  SelPos extent = SelPos{0, 0};
+  // Normalized bounds: [startRow, endRow], startCol inclusive on startRow, endCol exclusive on endRow.
+  int startCol = 0;
+  int startRow = 0;
+  int endCol = 0;
+  int endRow = 0;
+
+  VoidEmitter _onSelectionChange = new VoidEmitter();
+  func(func()->void)->IDisposable onSelectionChange;
+
+  init() {
+    this.onSelectionChange = this._onSelectionChange.event;
+  }
+
+  void dispose() {
+    this._onSelectionChange.dispose();
+  }
+
+  bool hasSelection() {
+    if (!this.active) {
+      return false;
+    }
+    return this.startRow != this.endRow || this.startCol != this.endCol;
+  }
+
+  void _normalize() {
+    int aRow = this.anchor.row;
+    int aCol = this.anchor.col;
+    int eRow = this.extent.row;
+    int eCol = this.extent.col;
+    if (aRow < eRow || (aRow == eRow && aCol <= eCol)) {
+      this.startRow = aRow;
+      this.startCol = aCol;
+      this.endRow = eRow;
+      this.endCol = eCol;
+    } else {
+      this.startRow = eRow;
+      this.startCol = eCol;
+      this.endRow = aRow;
+      this.endCol = aCol;
+    }
+  }
+
+  bool clearSelection() {
+    bool had = this.hasSelection();
+    this.active = false;
+    this.mode = SelectionMode.None;
+    this.startCol = 0;
+    this.startRow = 0;
+    this.endCol = 0;
+    this.endRow = 0;
+    if (had) {
+      this._onSelectionChange.fire();
+    }
+    return had;
+  }
+
+  void startChar(int col, int bufRow) {
+    this.active = true;
+    this.mode = SelectionMode.Char;
+    this.anchor = SelPos{col, bufRow};
+    this.extent = SelPos{col, bufRow};
+    this._normalize();
+  }
+
+  void updateDrag(int col, int bufRow, Buffer buffer, int cols, string wordSep) {
+    if (!this.active) {
+      return;
+    }
+    int clampedRow = imax(0, imin(bufRow, buffer.lines.length - 1));
+    int clampedCol = imax(0, imin(col, cols));
+    if (this.mode == SelectionMode.Char) {
+      this.extent = SelPos{clampedCol, clampedRow};
+      this._normalize();
+      this._onSelectionChange.fire();
+    } else if (this.mode == SelectionMode.Word) {
+      SelPos wStart = this._wordStart(clampedCol, clampedRow, buffer, wordSep);
+      SelPos wEnd = this._wordEnd(clampedCol, clampedRow, buffer, cols, wordSep);
+      if (clampedRow < this.anchor.row || (clampedRow == this.anchor.row && clampedCol < this.anchor.col)) {
+        this.extent = wStart;
+      } else {
+        this.extent = wEnd;
+      }
+      this._normalize();
+      this._onSelectionChange.fire();
+    } else if (this.mode == SelectionMode.Line) {
+      WrappedRange wr = buffer.getWrappedRangeForLine(clampedRow);
+      if (clampedRow < this.anchor.row) {
+        this.extent = SelPos{0, wr.first};
+      } else {
+        this.extent = SelPos{cols, wr.last};
+      }
+      this._normalize();
+      this._onSelectionChange.fire();
+    }
+  }
+
+  void selectWordAt(int col, int bufRow, Buffer buffer, int cols, string wordSep) {
+    int clampedRow = imax(0, imin(bufRow, buffer.lines.length - 1));
+    int clampedCol = imax(0, imin(col, cols - 1));
+    this.active = true;
+    this.mode = SelectionMode.Word;
+    this.anchor = this._wordStart(clampedCol, clampedRow, buffer, wordSep);
+    this.extent = this._wordEnd(clampedCol, clampedRow, buffer, cols, wordSep);
+    this._normalize();
+    this._onSelectionChange.fire();
+  }
+
+  void selectLineAt(int bufRow, Buffer buffer, int cols) {
+    int clampedRow = imax(0, imin(bufRow, buffer.lines.length - 1));
+    WrappedRange wr = buffer.getWrappedRangeForLine(clampedRow);
+    this.active = true;
+    this.mode = SelectionMode.Line;
+    this.anchor = SelPos{0, wr.first};
+    this.extent = SelPos{cols, wr.last};
+    this._normalize();
+    this._onSelectionChange.fire();
+  }
+
+  void select(int col, int bufRow, int length, int cols) {
+    if (length <= 0) {
+      this.clearSelection();
+      return;
+    }
+    int totalCol = col + length;
+    int endRow = bufRow + (totalCol / cols);
+    int endCol = totalCol % cols;
+    if (endCol == 0 && totalCol > col) {
+      endRow = endRow - 1;
+      endCol = cols;
+    }
+    this.active = true;
+    this.mode = SelectionMode.Char;
+    this.anchor = SelPos{col, bufRow};
+    this.extent = SelPos{endCol, endRow};
+    this._normalize();
+    this._onSelectionChange.fire();
+  }
+
+  void selectLines(int start, int end, Buffer buffer, int cols) {
+    int maxRow = imax(0, buffer.lines.length - 1);
+    int s = imax(0, imin(start, maxRow));
+    int e = imax(s, imin(end, maxRow));
+    this.active = true;
+    this.mode = SelectionMode.Line;
+    this.anchor = SelPos{0, s};
+    this.extent = SelPos{cols, e};
+    this._normalize();
+    this._onSelectionChange.fire();
+  }
+
+  void selectAll(Buffer buffer, int cols) {
+    if (buffer.lines.length == 0) {
+      return;
+    }
+    this.selectLines(0, buffer.lines.length - 1, buffer, cols);
+  }
+
+  bool hasSelectionOnRow(int bufRow) {
+    if (!this.hasSelection()) {
+      return false;
+    }
+    return bufRow >= this.startRow && bufRow <= this.endRow;
+  }
+
+  bool isCellSelected(int col, int bufRow) {
+    if (!this.hasSelection()) {
+      return false;
+    }
+    if (bufRow < this.startRow || bufRow > this.endRow) {
+      return false;
+    }
+    if (this.startRow == this.endRow) {
+      return col >= this.startCol && col < this.endCol;
+    }
+    if (bufRow == this.startRow) {
+      return col >= this.startCol;
+    }
+    if (bufRow == this.endRow) {
+      return col < this.endCol;
+    }
+    return true;
+  }
+
+  string getSelection(Buffer buffer, int cols) {
+    if (!this.hasSelection()) {
+      return "";
+    }
+    string[] parts = [];
+    int maxRow = imin(this.endRow, buffer.lines.length - 1);
+    for (int r = imax(0, this.startRow); r <= maxRow; r++) {
+      BufferLine? line = buffer.lines.get(r);
+      if (line != null) {
+        int sCol = if (r == this.startRow) { this.startCol } else { 0 };
+        int eCol = if (r == this.endRow) { this.endCol } else { cols };
+        bool nextWrapped = false;
+        if (r + 1 < buffer.lines.length) {
+          BufferLine? nextLine = buffer.lines.get(r + 1);
+          if (nextLine != null) {
+            nextWrapped = nextLine.isWrapped;
+          }
+        }
+        bool trimRight = r == this.endRow || !nextWrapped;
+        string text = line.translateToString(trimRight, sCol, eCol);
+        if (r > this.startRow && line.isWrapped && parts.length > 0) {
+          parts[parts.length - 1] = parts[parts.length - 1] + text;
+        } else {
+          parts.push(text);
+        }
+      }
+    }
+    return parts.join("\n");
+  }
+
+  JsValue getSelectionPosition() {
+    if (!this.hasSelection()) {
+      return JS.undefined();
+    }
+    return object {
+      start: object { x: this.startCol, y: this.startRow },
+      end: object { x: this.endCol, y: this.endRow }
+    };
+  }
+
+  SelPos _wordStart(int col, int row, Buffer buffer, string wordSep) {
+    BufferLine? line = buffer.lines.get(row);
+    if (line == null) {
+      return SelPos{col, row};
+    }
+    int c = imin(col, line.length - 1);
+    if (c < 0) {
+      return SelPos{0, row};
+    }
+    bool startSep = _isWordSep(line.getString(c), wordSep);
+    while (c > 0) {
+      bool sep = _isWordSep(line.getString(c - 1), wordSep);
+      if (sep != startSep) {
+        break;
+      }
+      c = c - 1;
+    }
+    return SelPos{c, row};
+  }
+
+  SelPos _wordEnd(int col, int row, Buffer buffer, int cols, string wordSep) {
+    BufferLine? line = buffer.lines.get(row);
+    if (line == null) {
+      return SelPos{col + 1, row};
+    }
+    int c = imin(col, line.length - 1);
+    if (c < 0) {
+      return SelPos{0, row};
+    }
+    bool startSep = _isWordSep(line.getString(c), wordSep);
+    int limit = line.length;
+    while (c < limit) {
+      bool sep = _isWordSep(line.getString(c), wordSep);
+      if (sep != startSep) {
+        break;
+      }
+      int w = line.getWidth(c);
+      c = c + if (w > 0) { w } else { 1 };
+    }
+    return SelPos{imin(c, cols), row};
+  }
+}

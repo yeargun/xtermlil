@@ -138,3 +138,19 @@ export void consoleInfo(JsValue a) {
 export void consoleDebug(JsValue a) {
   console.debug(a);
 }
+
+// added by public API: an enumerable, configurable accessor pair (what upstream's
+// `Object.defineProperty(obj, key, { get, set })` over an existing own data property gives).
+export void defineEnumerableAccessor(JsValue target, string key, JsValue getter, JsValue setter) {
+  Object.defineProperty(target, key, object { get: getter, set: setter, configurable: true, enumerable: true });
+}
+
+// added by public API: the one `performance` extern (identical extern declarations in two modules
+// conflict; TaskQueue and WriteBuffer each had one).
+extern class Performance {
+  float now();
+}
+extern Performance performance;
+export float performanceNow() {
+  return performance.now();
+}

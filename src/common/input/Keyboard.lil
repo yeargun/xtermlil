@@ -30,33 +30,41 @@ export class KeyboardResult {
   init() { }
 }
 
-// reg + shift key mappings for digits and special chars: keyCode -> [regular, shifted]
-Map<int, string[]> KEYCODE_KEY_MAPPINGS = new Map();
+// reg + shift key mappings for digits and special chars, flat by keyCode ("" = none)
+string[] KEYCODE_KEY_REGULAR = [];
+string[] KEYCODE_KEY_SHIFTED = [];
+
+void _setMapping(int keyCode, string regular, string shifted) {
+  KEYCODE_KEY_REGULAR[keyCode] = regular;
+  KEYCODE_KEY_SHIFTED[keyCode] = shifted;
+}
 
 void _initMappings() {
-  // digits 0-9
-  KEYCODE_KEY_MAPPINGS.set(48, ["0", ")"]);
-  KEYCODE_KEY_MAPPINGS.set(49, ["1", "!"]);
-  KEYCODE_KEY_MAPPINGS.set(50, ["2", "@"]);
-  KEYCODE_KEY_MAPPINGS.set(51, ["3", "#"]);
-  KEYCODE_KEY_MAPPINGS.set(52, ["4", "$"]);
-  KEYCODE_KEY_MAPPINGS.set(53, ["5", "%"]);
-  KEYCODE_KEY_MAPPINGS.set(54, ["6", "^"]);
-  KEYCODE_KEY_MAPPINGS.set(55, ["7", "&"]);
-  KEYCODE_KEY_MAPPINGS.set(56, ["8", "*"]);
-  KEYCODE_KEY_MAPPINGS.set(57, ["9", "("]);
-  // special chars
-  KEYCODE_KEY_MAPPINGS.set(186, [";", ":"]);
-  KEYCODE_KEY_MAPPINGS.set(187, ["=", "+"]);
-  KEYCODE_KEY_MAPPINGS.set(188, [",", "<"]);
-  KEYCODE_KEY_MAPPINGS.set(189, ["-", "_"]);
-  KEYCODE_KEY_MAPPINGS.set(190, [".", ">"]);
-  KEYCODE_KEY_MAPPINGS.set(191, ["/", "?"]);
-  KEYCODE_KEY_MAPPINGS.set(192, ["`", "~"]);
-  KEYCODE_KEY_MAPPINGS.set(219, ["[", "{"]);
-  KEYCODE_KEY_MAPPINGS.set(220, ["\\", "|"]);
-  KEYCODE_KEY_MAPPINGS.set(221, ["]", "}"]);
-  KEYCODE_KEY_MAPPINGS.set(222, ["'", "\""]);
+  for (int i = 0; i <= 222; i++) {
+    KEYCODE_KEY_REGULAR.push("");
+    KEYCODE_KEY_SHIFTED.push("");
+  }
+  _setMapping(48, "0", ")");
+  _setMapping(49, "1", "!");
+  _setMapping(50, "2", "@");
+  _setMapping(51, "3", "#");
+  _setMapping(52, "4", "$");
+  _setMapping(53, "5", "%");
+  _setMapping(54, "6", "^");
+  _setMapping(55, "7", "&");
+  _setMapping(56, "8", "*");
+  _setMapping(57, "9", "(");
+  _setMapping(186, ";", ":");
+  _setMapping(187, "=", "+");
+  _setMapping(188, ",", "<");
+  _setMapping(189, "-", "_");
+  _setMapping(190, ".", ">");
+  _setMapping(191, "/", "?");
+  _setMapping(192, "`", "~");
+  _setMapping(219, "[", "{");
+  _setMapping(220, "\\", "|");
+  _setMapping(221, "]", "}");
+  _setMapping(222, "'", "\"");
 }
 _initMappings();
 
@@ -257,10 +265,9 @@ export KeyboardResult evaluateKeyboardEvent(JsValue ev, bool applicationCursorMo
       }
     } else if ((!isMac || macOptionIsMeta) && altKey && !metaKey) {
       // On macOS this is a third level shift when !macOptionIsMeta. Use <Esc> instead.
-      string[]? keyMapping = KEYCODE_KEY_MAPPINGS.get(keyCode);
       string mapped = "";
-      if (keyMapping != null) {
-        mapped = if (!shiftKey) { keyMapping[0] } else { keyMapping[1] };
+      if (keyCode >= 0 && keyCode <= 222) {
+        mapped = if (!shiftKey) { KEYCODE_KEY_REGULAR[keyCode] } else { KEYCODE_KEY_SHIFTED[keyCode] };
       }
       if (mapped.length > 0) {
         result.key = C0.ESC + mapped;

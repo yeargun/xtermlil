@@ -1,0 +1,49 @@
+// Helpers for the public API objects: LilScript events and disposables seen from JavaScript.
+// An upstream `IEvent<T>` handed to JavaScript is a function `(listener) => { dispose() }`.
+import { IDisposable } from "../Lifecycle";
+import { newError } from "../Host";
+
+// `{ dispose() }` for a LilScript IDisposable.
+export JsValue jsDisposable(IDisposable d) {
+  func()->void dispose = () => d.dispose();
+  return object { dispose: dispose as JsValue };
+}
+
+// A JavaScript-callable subscribe function for an event; `convert` turns each payload into its
+// JavaScript value.
+export JsValue jsEvent<T>(func(func(T)->void)->IDisposable event, func(T)->JsValue convert) {
+  func(JsValue)->JsValue subscribe = (JsValue listener) => {
+    return jsDisposable(event((T e) => {
+      listener(convert(e));
+    }));
+  };
+  return subscribe as JsValue;
+}
+
+export JsValue jsStringEvent(func(func(string)->void)->IDisposable event) {
+  return jsEvent(event, (string s) => s as JsValue);
+}
+
+export JsValue jsIntEvent(func(func(int)->void)->IDisposable event) {
+  return jsEvent(event, (int n) => n as JsValue);
+}
+
+export JsValue jsVoidEvent(func(func()->void)->IDisposable event) {
+  func(JsValue)->JsValue subscribe = (JsValue listener) => {
+    return jsDisposable(event(() => {
+      listener();
+    }));
+  };
+  return subscribe as JsValue;
+}
+
+// upstream's `_verifyIntegers` for one value: `value === Infinity || isNaN(value) || value % 1 !== 0`
+// throws; the (integral) value is returned as an int.
+extern float Number(JsValue value);
+export int verifyInteger(JsValue value) {
+  float f = Number(value);
+  if (f == 1.0 / 0.0 || f != f || f % 1.0 != 0.0) {
+    throw newError("This API only accepts integers");
+  }
+  return f.toInt();
+}

@@ -1,55 +1,61 @@
 // Port of src/common/data/Charsets.ts.
 //
-// ICharset (upstream `{ [key: string]: string | undefined }`) is `Map<string, string>`: look a
-// character up with `charset.get(ch)` (returns `string?`). CHARSETS maps a designator ('0', 'A',
+// ICharset (upstream `{ [key: string]: string | undefined }`) is an `Int32Array(128)`: entry c is the
+// replacement code point for input code c, 0 when unmapped. CHARSETS maps a designator ('0', 'A',
 // 'B', ...) to its table; 'B' (US) is stored as absent, as upstream stores `undefined`.
 // Map has no key iteration, so CHARSET_FLAGS lists the designators in upstream's `for (flag in
 // CHARSETS)` order (integer-like keys first, then insertion order) for InputHandler's handler loop.
 // DEFAULT_CHARSET is absent: upstream reads CHARSETS['B'] before any table is assigned.
 
-export Map<string, Map<string, string>?> CHARSETS = new Map();
+export Map<string, Int32Array?> CHARSETS = new Map();
 
-export Map<string, string>? DEFAULT_CHARSET = null;
+export Int32Array? DEFAULT_CHARSET = null;
+
+// Performance first: a charset is a flat table of 128 code points indexed by the input code unit
+// (0 = not mapped), so print() replaces a character with one array read.
+void _put(Int32Array t, string from, string to) {
+  t[from.charCodeAt(0) | 0] = to.charCodeAt(0) | 0;
+}
 
 void _set0() {
-  Map<string, string> t = new Map();
-  t.set("`", "\u25c6");
-  t.set("a", "\u2592");
-  t.set("b", "\u2409");
-  t.set("c", "\u240c");
-  t.set("d", "\u240d");
-  t.set("e", "\u240a");
-  t.set("f", "\u00b0");
-  t.set("g", "\u00b1");
-  t.set("h", "\u2424");
-  t.set("i", "\u240b");
-  t.set("j", "\u2518");
-  t.set("k", "\u2510");
-  t.set("l", "\u250c");
-  t.set("m", "\u2514");
-  t.set("n", "\u253c");
-  t.set("o", "\u23ba");
-  t.set("p", "\u23bb");
-  t.set("q", "\u2500");
-  t.set("r", "\u23bc");
-  t.set("s", "\u23bd");
-  t.set("t", "\u251c");
-  t.set("u", "\u2524");
-  t.set("v", "\u2534");
-  t.set("w", "\u252c");
-  t.set("x", "\u2502");
-  t.set("y", "\u2264");
-  t.set("z", "\u2265");
-  t.set("{", "\u03c0");
-  t.set("|", "\u2260");
-  t.set("}", "\u00a3");
-  t.set("~", "\u00b7");
+  Int32Array t = new Int32Array(128);
+  _put(t, "`", "\u25c6");
+  _put(t, "a", "\u2592");
+  _put(t, "b", "\u2409");
+  _put(t, "c", "\u240c");
+  _put(t, "d", "\u240d");
+  _put(t, "e", "\u240a");
+  _put(t, "f", "\u00b0");
+  _put(t, "g", "\u00b1");
+  _put(t, "h", "\u2424");
+  _put(t, "i", "\u240b");
+  _put(t, "j", "\u2518");
+  _put(t, "k", "\u2510");
+  _put(t, "l", "\u250c");
+  _put(t, "m", "\u2514");
+  _put(t, "n", "\u253c");
+  _put(t, "o", "\u23ba");
+  _put(t, "p", "\u23bb");
+  _put(t, "q", "\u2500");
+  _put(t, "r", "\u23bc");
+  _put(t, "s", "\u23bd");
+  _put(t, "t", "\u251c");
+  _put(t, "u", "\u2524");
+  _put(t, "v", "\u2534");
+  _put(t, "w", "\u252c");
+  _put(t, "x", "\u2502");
+  _put(t, "y", "\u2264");
+  _put(t, "z", "\u2265");
+  _put(t, "{", "\u03c0");
+  _put(t, "|", "\u2260");
+  _put(t, "}", "\u00a3");
+  _put(t, "~", "\u00b7");
   CHARSETS.set("0", t);
 }
 
 void _set1() {
-  Map<string, string> t = new Map();
-  t.set("#", "£");
+  Int32Array t = new Int32Array(128);
+  _put(t, "#", "£");
   CHARSETS.set("A", t);
 }
 
@@ -58,150 +64,150 @@ void _set2() {
 }
 
 void _set3() {
-  Map<string, string> t = new Map();
-  t.set("#", "£");
-  t.set("@", "¾");
-  t.set("[", "ij");
-  t.set("\\", "½");
-  t.set("]", "|");
-  t.set("{", "¨");
-  t.set("|", "f");
-  t.set("}", "¼");
-  t.set("~", "´");
+  Int32Array t = new Int32Array(128);
+  _put(t, "#", "£");
+  _put(t, "@", "¾");
+  _put(t, "[", "ij");
+  _put(t, "\\", "½");
+  _put(t, "]", "|");
+  _put(t, "{", "¨");
+  _put(t, "|", "f");
+  _put(t, "}", "¼");
+  _put(t, "~", "´");
   CHARSETS.set("4", t);
 }
 
 void _set4() {
-  Map<string, string> t = new Map();
-  t.set("[", "Ä");
-  t.set("\\", "Ö");
-  t.set("]", "Å");
-  t.set("^", "Ü");
-  t.set("`", "é");
-  t.set("{", "ä");
-  t.set("|", "ö");
-  t.set("}", "å");
-  t.set("~", "ü");
+  Int32Array t = new Int32Array(128);
+  _put(t, "[", "Ä");
+  _put(t, "\\", "Ö");
+  _put(t, "]", "Å");
+  _put(t, "^", "Ü");
+  _put(t, "`", "é");
+  _put(t, "{", "ä");
+  _put(t, "|", "ö");
+  _put(t, "}", "å");
+  _put(t, "~", "ü");
   CHARSETS.set("5", t);
   CHARSETS.set("C", t);
 }
 
 void _set5() {
-  Map<string, string> t = new Map();
-  t.set("#", "£");
-  t.set("@", "à");
-  t.set("[", "°");
-  t.set("\\", "ç");
-  t.set("]", "§");
-  t.set("{", "é");
-  t.set("|", "ù");
-  t.set("}", "è");
-  t.set("~", "¨");
+  Int32Array t = new Int32Array(128);
+  _put(t, "#", "£");
+  _put(t, "@", "à");
+  _put(t, "[", "°");
+  _put(t, "\\", "ç");
+  _put(t, "]", "§");
+  _put(t, "{", "é");
+  _put(t, "|", "ù");
+  _put(t, "}", "è");
+  _put(t, "~", "¨");
   CHARSETS.set("R", t);
 }
 
 void _set6() {
-  Map<string, string> t = new Map();
-  t.set("@", "à");
-  t.set("[", "â");
-  t.set("\\", "ç");
-  t.set("]", "ê");
-  t.set("^", "î");
-  t.set("`", "ô");
-  t.set("{", "é");
-  t.set("|", "ù");
-  t.set("}", "è");
-  t.set("~", "û");
+  Int32Array t = new Int32Array(128);
+  _put(t, "@", "à");
+  _put(t, "[", "â");
+  _put(t, "\\", "ç");
+  _put(t, "]", "ê");
+  _put(t, "^", "î");
+  _put(t, "`", "ô");
+  _put(t, "{", "é");
+  _put(t, "|", "ù");
+  _put(t, "}", "è");
+  _put(t, "~", "û");
   CHARSETS.set("Q", t);
 }
 
 void _set7() {
-  Map<string, string> t = new Map();
-  t.set("@", "§");
-  t.set("[", "Ä");
-  t.set("\\", "Ö");
-  t.set("]", "Ü");
-  t.set("{", "ä");
-  t.set("|", "ö");
-  t.set("}", "ü");
-  t.set("~", "ß");
+  Int32Array t = new Int32Array(128);
+  _put(t, "@", "§");
+  _put(t, "[", "Ä");
+  _put(t, "\\", "Ö");
+  _put(t, "]", "Ü");
+  _put(t, "{", "ä");
+  _put(t, "|", "ö");
+  _put(t, "}", "ü");
+  _put(t, "~", "ß");
   CHARSETS.set("K", t);
 }
 
 void _set8() {
-  Map<string, string> t = new Map();
-  t.set("#", "£");
-  t.set("@", "§");
-  t.set("[", "°");
-  t.set("\\", "ç");
-  t.set("]", "é");
-  t.set("`", "ù");
-  t.set("{", "à");
-  t.set("|", "ò");
-  t.set("}", "è");
-  t.set("~", "ì");
+  Int32Array t = new Int32Array(128);
+  _put(t, "#", "£");
+  _put(t, "@", "§");
+  _put(t, "[", "°");
+  _put(t, "\\", "ç");
+  _put(t, "]", "é");
+  _put(t, "`", "ù");
+  _put(t, "{", "à");
+  _put(t, "|", "ò");
+  _put(t, "}", "è");
+  _put(t, "~", "ì");
   CHARSETS.set("Y", t);
 }
 
 void _set9() {
-  Map<string, string> t = new Map();
-  t.set("@", "Ä");
-  t.set("[", "Æ");
-  t.set("\\", "Ø");
-  t.set("]", "Å");
-  t.set("^", "Ü");
-  t.set("`", "ä");
-  t.set("{", "æ");
-  t.set("|", "ø");
-  t.set("}", "å");
-  t.set("~", "ü");
+  Int32Array t = new Int32Array(128);
+  _put(t, "@", "Ä");
+  _put(t, "[", "Æ");
+  _put(t, "\\", "Ø");
+  _put(t, "]", "Å");
+  _put(t, "^", "Ü");
+  _put(t, "`", "ä");
+  _put(t, "{", "æ");
+  _put(t, "|", "ø");
+  _put(t, "}", "å");
+  _put(t, "~", "ü");
   CHARSETS.set("6", t);
   CHARSETS.set("E", t);
 }
 
 void _set10() {
-  Map<string, string> t = new Map();
-  t.set("#", "£");
-  t.set("@", "§");
-  t.set("[", "¡");
-  t.set("\\", "Ñ");
-  t.set("]", "¿");
-  t.set("{", "°");
-  t.set("|", "ñ");
-  t.set("}", "ç");
+  Int32Array t = new Int32Array(128);
+  _put(t, "#", "£");
+  _put(t, "@", "§");
+  _put(t, "[", "¡");
+  _put(t, "\\", "Ñ");
+  _put(t, "]", "¿");
+  _put(t, "{", "°");
+  _put(t, "|", "ñ");
+  _put(t, "}", "ç");
   CHARSETS.set("Z", t);
 }
 
 void _set11() {
-  Map<string, string> t = new Map();
-  t.set("@", "É");
-  t.set("[", "Ä");
-  t.set("\\", "Ö");
-  t.set("]", "Å");
-  t.set("^", "Ü");
-  t.set("`", "é");
-  t.set("{", "ä");
-  t.set("|", "ö");
-  t.set("}", "å");
-  t.set("~", "ü");
+  Int32Array t = new Int32Array(128);
+  _put(t, "@", "É");
+  _put(t, "[", "Ä");
+  _put(t, "\\", "Ö");
+  _put(t, "]", "Å");
+  _put(t, "^", "Ü");
+  _put(t, "`", "é");
+  _put(t, "{", "ä");
+  _put(t, "|", "ö");
+  _put(t, "}", "å");
+  _put(t, "~", "ü");
   CHARSETS.set("7", t);
   CHARSETS.set("H", t);
 }
 
 void _set12() {
-  Map<string, string> t = new Map();
-  t.set("#", "ù");
-  t.set("@", "à");
-  t.set("[", "é");
-  t.set("\\", "ç");
-  t.set("]", "ê");
-  t.set("^", "î");
-  t.set("_", "è");
-  t.set("`", "ô");
-  t.set("{", "ä");
-  t.set("|", "ö");
-  t.set("}", "ü");
-  t.set("~", "û");
+  Int32Array t = new Int32Array(128);
+  _put(t, "#", "ù");
+  _put(t, "@", "à");
+  _put(t, "[", "é");
+  _put(t, "\\", "ç");
+  _put(t, "]", "ê");
+  _put(t, "^", "î");
+  _put(t, "_", "è");
+  _put(t, "`", "ô");
+  _put(t, "{", "ä");
+  _put(t, "|", "ö");
+  _put(t, "}", "ü");
+  _put(t, "~", "û");
   CHARSETS.set("=", t);
 }
 

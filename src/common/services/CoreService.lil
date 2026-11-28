@@ -5,7 +5,7 @@ import { Disposable, IDisposable } from "../Lifecycle";
 import { Emitter, VoidEmitter } from "../Event";
 import { Buffer } from "../buffer/Buffer";
 import { BufferService } from "./BufferService";
-import { LogService } from "./LogService";
+import { LogLevelEnum, LogService } from "./LogService";
 import { OptionsService } from "./OptionsService";
 
 export class IModes {
@@ -110,8 +110,11 @@ export class CoreService extends Disposable {
 
     // Fire onData API
     this._logService.debug("sending data \"" + data + "\"");
-    func()->JsValue codes = () => charCodes(data);
-    this._logService.trace("sending data (codes)", codes as JsValue);
+    // The lazy codes closure is built only when trace logging is on (no per-event allocation).
+    if (this._logService.logLevel() <= LogLevelEnum.TRACE) {
+      func()->JsValue codes = () => charCodes(data);
+      this._logService.trace("sending data (codes)", codes as JsValue);
+    }
     this._onData.fire(data);
   }
 
@@ -120,8 +123,11 @@ export class CoreService extends Disposable {
       return;
     }
     this._logService.debug("sending binary \"" + data + "\"");
-    func()->JsValue codes = () => charCodes(data);
-    this._logService.trace("sending binary (codes)", codes as JsValue);
+    // The lazy codes closure is built only when trace logging is on (no per-event allocation).
+    if (this._logService.logLevel() <= LogLevelEnum.TRACE) {
+      func()->JsValue codes = () => charCodes(data);
+      this._logService.trace("sending binary (codes)", codes as JsValue);
+    }
     this._onBinary.fire(data);
   }
 }
