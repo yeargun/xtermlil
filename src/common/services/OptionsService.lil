@@ -1,0 +1,364 @@
+// Port of src/common/services/OptionsService.ts.
+// `rawOptions` is a typed class (TerminalOptions) instead of a plain object; `options` is the
+// public JavaScript object with a validating getter/setter per key, as upstream.
+import { Disposable, IDisposable, toDisposable } from "../Lifecycle";
+import { Emitter } from "../Event";
+import { isMac } from "../Platform";
+import { defineAccessor, newError, consoleError, objectKeys } from "../Host";
+
+export class TerminalOptions {
+  int cols = 80;
+  int rows = 24;
+  bool showCursorImmediately = false;
+  bool cursorBlink = false;
+  int blinkIntervalDuration = 0;
+  string cursorStyle = "block";
+  int cursorWidth = 1;
+  string cursorInactiveStyle = "outline";
+  bool drawBoldTextInBrightColors = true;
+  JsValue documentOverride = null;
+  float fastScrollSensitivity = 5;
+  string fontFamily = "monospace";
+  float fontSize = 15;
+  // FontWeight: 'normal' | 'bold' | '100'..'900' | number.
+  JsValue fontWeight = "normal";
+  JsValue fontWeightBold = "bold";
+  bool ignoreBracketedPasteMode = false;
+  float lineHeight = 1.0;
+  float letterSpacing = 0;
+  JsValue linkHandler = null;
+  string logLevel = "info";
+  JsValue logger = null;
+  int scrollback = 1000;
+  JsValue scrollbar = object { showScrollbar: true };
+  bool scrollOnEraseInDisplay = false;
+  bool scrollOnUserInput = true;
+  float scrollSensitivity = 1;
+  bool screenReaderMode = false;
+  int smoothScrollDuration = 0;
+  bool macOptionIsMeta = false;
+  bool macOptionClickForcesSelection = false;
+  float minimumContrastRatio = 1;
+  bool mouseEventsRequireAlt = false;
+  bool disableStdin = false;
+  bool allowProposedApi = false;
+  bool allowTransparency = false;
+  int tabStopWidth = 8;
+  JsValue theme = object { };
+  bool reflowCursorLine = false;
+  bool rescaleOverlappingGlyphs = false;
+  bool rightClickSelectsWord = false;
+  JsValue windowOptions = object { };
+  JsValue windowsPty = object { };
+  string wordSeparator = " ()[]{}',\"`";
+  bool altClickMovesCursor = true;
+  bool convertEol = false;
+  string termName = "xterm";
+  JsValue quirks = object { };
+  JsValue vtExtensions = object { };
+  // Keys upstream accepts through `[key: string]: any` (addons store their own options here).
+  JsValue extra = object { };
+  init() {
+    this.rightClickSelectsWord = isMac();
+  }
+}
+
+// Every key of DEFAULT_OPTIONS, in upstream order.
+export const string[] OPTION_KEYS = [
+  "cols", "rows", "showCursorImmediately", "cursorBlink", "blinkIntervalDuration", "cursorStyle",
+  "cursorWidth", "cursorInactiveStyle", "drawBoldTextInBrightColors", "documentOverride",
+  "fastScrollSensitivity", "fontFamily", "fontSize", "fontWeight", "fontWeightBold",
+  "ignoreBracketedPasteMode", "lineHeight", "letterSpacing", "linkHandler", "logLevel", "logger",
+  "scrollback", "scrollbar", "scrollOnEraseInDisplay", "scrollOnUserInput", "scrollSensitivity",
+  "screenReaderMode", "smoothScrollDuration", "macOptionIsMeta", "macOptionClickForcesSelection",
+  "minimumContrastRatio", "mouseEventsRequireAlt", "disableStdin", "allowProposedApi",
+  "allowTransparency", "tabStopWidth", "theme", "reflowCursorLine", "rescaleOverlappingGlyphs",
+  "rightClickSelectsWord", "windowOptions", "windowsPty", "wordSeparator", "altClickMovesCursor",
+  "convertEol", "termName", "quirks", "vtExtensions"
+];
+
+const string[] FONT_WEIGHT_OPTIONS = ["normal", "bold", "100", "200", "300", "400", "500", "600", "700", "800", "900"];
+
+export bool isOptionKey(string key) {
+  return OPTION_KEYS.includes(key);
+}
+
+float num(JsValue v) {
+  return v as float;
+}
+
+bool truthy(JsValue v) {
+  return v.truthy();
+}
+
+int toInt(float v) {
+  if (v > 2147483647) {
+    return 2147483647;
+  }
+  if (v < -2147483648) {
+    return -2147483648;
+  }
+  return v.toInt();
+}
+
+// The typed value of one option, as JavaScript sees it.
+export JsValue getOptionValue(TerminalOptions o, string key) {
+  return match (key) {
+    "cols" => o.cols as JsValue,
+    "rows" => o.rows as JsValue,
+    "showCursorImmediately" => o.showCursorImmediately as JsValue,
+    "cursorBlink" => o.cursorBlink as JsValue,
+    "blinkIntervalDuration" => o.blinkIntervalDuration as JsValue,
+    "cursorStyle" => o.cursorStyle as JsValue,
+    "cursorWidth" => o.cursorWidth as JsValue,
+    "cursorInactiveStyle" => o.cursorInactiveStyle as JsValue,
+    "drawBoldTextInBrightColors" => o.drawBoldTextInBrightColors as JsValue,
+    "documentOverride" => o.documentOverride,
+    "fastScrollSensitivity" => o.fastScrollSensitivity as JsValue,
+    "fontFamily" => o.fontFamily as JsValue,
+    "fontSize" => o.fontSize as JsValue,
+    "fontWeight" => o.fontWeight,
+    "fontWeightBold" => o.fontWeightBold,
+    "ignoreBracketedPasteMode" => o.ignoreBracketedPasteMode as JsValue,
+    "lineHeight" => o.lineHeight as JsValue,
+    "letterSpacing" => o.letterSpacing as JsValue,
+    "linkHandler" => o.linkHandler,
+    "logLevel" => o.logLevel as JsValue,
+    "logger" => o.logger,
+    "scrollback" => o.scrollback as JsValue,
+    "scrollbar" => o.scrollbar,
+    "scrollOnEraseInDisplay" => o.scrollOnEraseInDisplay as JsValue,
+    "scrollOnUserInput" => o.scrollOnUserInput as JsValue,
+    "scrollSensitivity" => o.scrollSensitivity as JsValue,
+    "screenReaderMode" => o.screenReaderMode as JsValue,
+    "smoothScrollDuration" => o.smoothScrollDuration as JsValue,
+    "macOptionIsMeta" => o.macOptionIsMeta as JsValue,
+    "macOptionClickForcesSelection" => o.macOptionClickForcesSelection as JsValue,
+    "minimumContrastRatio" => o.minimumContrastRatio as JsValue,
+    "mouseEventsRequireAlt" => o.mouseEventsRequireAlt as JsValue,
+    "disableStdin" => o.disableStdin as JsValue,
+    "allowProposedApi" => o.allowProposedApi as JsValue,
+    "allowTransparency" => o.allowTransparency as JsValue,
+    "tabStopWidth" => o.tabStopWidth as JsValue,
+    "theme" => o.theme,
+    "reflowCursorLine" => o.reflowCursorLine as JsValue,
+    "rescaleOverlappingGlyphs" => o.rescaleOverlappingGlyphs as JsValue,
+    "rightClickSelectsWord" => o.rightClickSelectsWord as JsValue,
+    "windowOptions" => o.windowOptions,
+    "windowsPty" => o.windowsPty,
+    "wordSeparator" => o.wordSeparator as JsValue,
+    "altClickMovesCursor" => o.altClickMovesCursor as JsValue,
+    "convertEol" => o.convertEol as JsValue,
+    "termName" => o.termName as JsValue,
+    "quirks" => o.quirks,
+    "vtExtensions" => o.vtExtensions,
+    _ => o.extra[key]
+  };
+}
+
+// Stores an already sanitized value; returns whether it changed (upstream compares with !==).
+export bool setOptionValue(TerminalOptions o, string key, JsValue v) {
+  JsValue old = getOptionValue(o, key);
+  if (old == v) {
+    return false;
+  }
+  if (key == "cols") { o.cols = toInt(num(v)); }
+  else if (key == "rows") { o.rows = toInt(num(v)); }
+  else if (key == "showCursorImmediately") { o.showCursorImmediately = truthy(v); }
+  else if (key == "cursorBlink") { o.cursorBlink = truthy(v); }
+  else if (key == "blinkIntervalDuration") { o.blinkIntervalDuration = toInt(num(v)); }
+  else if (key == "cursorStyle") { o.cursorStyle = v as string; }
+  else if (key == "cursorWidth") { o.cursorWidth = toInt(num(v)); }
+  else if (key == "cursorInactiveStyle") { o.cursorInactiveStyle = v as string; }
+  else if (key == "drawBoldTextInBrightColors") { o.drawBoldTextInBrightColors = truthy(v); }
+  else if (key == "documentOverride") { o.documentOverride = v; }
+  else if (key == "fastScrollSensitivity") { o.fastScrollSensitivity = num(v); }
+  else if (key == "fontFamily") { o.fontFamily = v as string; }
+  else if (key == "fontSize") { o.fontSize = num(v); }
+  else if (key == "fontWeight") { o.fontWeight = v; }
+  else if (key == "fontWeightBold") { o.fontWeightBold = v; }
+  else if (key == "ignoreBracketedPasteMode") { o.ignoreBracketedPasteMode = truthy(v); }
+  else if (key == "lineHeight") { o.lineHeight = num(v); }
+  else if (key == "letterSpacing") { o.letterSpacing = num(v); }
+  else if (key == "linkHandler") { o.linkHandler = v; }
+  else if (key == "logLevel") { o.logLevel = v as string; }
+  else if (key == "logger") { o.logger = v; }
+  else if (key == "scrollback") { o.scrollback = toInt(num(v)); }
+  else if (key == "scrollbar") { o.scrollbar = v; }
+  else if (key == "scrollOnEraseInDisplay") { o.scrollOnEraseInDisplay = truthy(v); }
+  else if (key == "scrollOnUserInput") { o.scrollOnUserInput = truthy(v); }
+  else if (key == "scrollSensitivity") { o.scrollSensitivity = num(v); }
+  else if (key == "screenReaderMode") { o.screenReaderMode = truthy(v); }
+  else if (key == "smoothScrollDuration") { o.smoothScrollDuration = toInt(num(v)); }
+  else if (key == "macOptionIsMeta") { o.macOptionIsMeta = truthy(v); }
+  else if (key == "macOptionClickForcesSelection") { o.macOptionClickForcesSelection = truthy(v); }
+  else if (key == "minimumContrastRatio") { o.minimumContrastRatio = num(v); }
+  else if (key == "mouseEventsRequireAlt") { o.mouseEventsRequireAlt = truthy(v); }
+  else if (key == "disableStdin") { o.disableStdin = truthy(v); }
+  else if (key == "allowProposedApi") { o.allowProposedApi = truthy(v); }
+  else if (key == "allowTransparency") { o.allowTransparency = truthy(v); }
+  else if (key == "tabStopWidth") { o.tabStopWidth = toInt(num(v)); }
+  else if (key == "theme") { o.theme = v; }
+  else if (key == "reflowCursorLine") { o.reflowCursorLine = truthy(v); }
+  else if (key == "rescaleOverlappingGlyphs") { o.rescaleOverlappingGlyphs = truthy(v); }
+  else if (key == "rightClickSelectsWord") { o.rightClickSelectsWord = truthy(v); }
+  else if (key == "windowOptions") { o.windowOptions = v; }
+  else if (key == "windowsPty") { o.windowsPty = v; }
+  else if (key == "wordSeparator") { o.wordSeparator = v as string; }
+  else if (key == "altClickMovesCursor") { o.altClickMovesCursor = truthy(v); }
+  else if (key == "convertEol") { o.convertEol = truthy(v); }
+  else if (key == "termName") { o.termName = v as string; }
+  else if (key == "quirks") { o.quirks = v; }
+  else if (key == "vtExtensions") { o.vtExtensions = v; }
+  else { o.extra[key] = v; }
+  return true;
+}
+
+bool isCursorStyle(JsValue value) {
+  return value == "block" || value == "underline" || value == "bar";
+}
+
+JsValue defaultOption(string key) {
+  return getOptionValue(new TerminalOptions(), key);
+}
+
+// _sanitizeAndValidateOption: throws as upstream does.
+export JsValue sanitizeAndValidateOption(string key, JsValue value) {
+  JsValue v = value;
+  if (key == "cursorStyle") {
+    if (!v.truthy()) {
+      v = defaultOption(key);
+    }
+    if (!isCursorStyle(v)) {
+      throw newError("\"" + (v as string) + "\" is not a valid value for " + key);
+    }
+  } else if (key == "wordSeparator") {
+    if (!v.truthy()) {
+      v = defaultOption(key);
+    }
+  } else if (key == "fontWeight" || key == "fontWeightBold") {
+    if (typeof v == "number" && 1 <= num(v) && num(v) <= 1000) {
+      return v;
+    }
+    bool known = false;
+    if (typeof v == "string") {
+      known = FONT_WEIGHT_OPTIONS.includes(v as string);
+    }
+    v = if (known) { v } else { defaultOption(key) };
+  } else if (key == "blinkIntervalDuration") {
+    float f = num(v).floor();
+    if (f < 0) {
+      throw newError(key + " cannot be less than 0, value: " + f);
+    }
+    v = f as JsValue;
+  } else if (key == "cursorWidth" || key == "lineHeight" || key == "tabStopWidth") {
+    if (key == "cursorWidth") {
+      v = num(v).floor() as JsValue;
+    }
+    if (num(v) < 1) {
+      throw newError(key + " cannot be less than 1, value: " + num(v));
+    }
+  } else if (key == "minimumContrastRatio") {
+    float r = (num(v) * 10).round() / 10;
+    v = r.min(21.0).max(1.0) as JsValue;
+  } else if (key == "scrollback") {
+    float s = num(v);
+    if (s > 4294967295.0) {
+      s = 4294967295.0;
+    }
+    if (s < 0) {
+      throw newError(key + " cannot be less than 0, value: " + s);
+    }
+    v = s as JsValue;
+  } else if (key == "fastScrollSensitivity" || key == "scrollSensitivity") {
+    if (num(v) <= 0) {
+      throw newError(key + " cannot be less than or equal to 0, value: " + num(v));
+    }
+  } else if (key == "rows" || key == "cols") {
+    if (!v.truthy() && v != 0) {
+      throw newError(key + " must be numeric, value: " + (v as string));
+    }
+  } else if (key == "windowsPty") {
+    if (v == null || v == undefined) {
+      v = object { };
+    }
+  }
+  return v;
+}
+
+export class OptionsService extends Disposable {
+  TerminalOptions rawOptions;
+  // Public API object: one validating accessor per key.
+  JsValue options;
+  Emitter<string> _onOptionChange;
+  func(func(string)->void)->IDisposable onOptionChange;
+
+  init(JsValue options) {
+    super();
+    this._onOptionChange = new Emitter();
+    this._register(this._onOptionChange);
+    this.onOptionChange = this._onOptionChange.event;
+    TerminalOptions raw = new TerminalOptions();
+    if (options != null && options != undefined) {
+      for (string key of objectKeys(options)) {
+        if (isOptionKey(key)) {
+          try {
+            setOptionValue(raw, key, sanitizeAndValidateOption(key, options[key]));
+          } catch (JsValue e) {
+            consoleError(e);
+          }
+        }
+      }
+    }
+    this.rawOptions = raw;
+    this.options = object { };
+    this._setupOptions();
+    this._register(toDisposable(() => {
+      this.rawOptions.linkHandler = null;
+      this.rawOptions.documentOverride = null;
+    }));
+  }
+
+  IDisposable onSpecificOptionChange(string key, func(JsValue)->void listener) {
+    return this.onOptionChange((string eventKey) => {
+      if (eventKey == key) {
+        listener(getOptionValue(this.rawOptions, key));
+      }
+    });
+  }
+
+  IDisposable onMultipleOptionChange(string[] keys, func()->void listener) {
+    return this.onOptionChange((string eventKey) => {
+      if (keys.indexOf(eventKey) != -1) {
+        listener();
+      }
+    });
+  }
+
+  // The setter behind `options[key] = value` (and Terminal.options = {...}).
+  void setOption(string key, JsValue value) {
+    if (!isOptionKey(key)) {
+      throw newError("No option with key \"" + key + "\"");
+    }
+    JsValue v = sanitizeAndValidateOption(key, value);
+    if (setOptionValue(this.rawOptions, key, v)) {
+      this._onOptionChange.fire(key);
+    }
+  }
+
+  JsValue getOption(string key) {
+    if (!isOptionKey(key)) {
+      throw newError("No option with key \"" + key + "\"");
+    }
+    return getOptionValue(this.rawOptions, key);
+  }
+
+  void _setupOptions() {
+    for (string key of OPTION_KEYS) {
+      string k = key;
+      func()->JsValue getter = () => this.getOption(k);
+      func(JsValue)->void setter = (JsValue value) => this.setOption(k, value);
+      defineAccessor(this.options, k, getter as JsValue, setter as JsValue);
+    }
+  }
+}

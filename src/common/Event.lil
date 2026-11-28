@@ -1,0 +1,134 @@
+// Port of src/common/Event.ts. `emitter.event(listener)` works as upstream: `event` is a field
+// holding the subscribe function.
+import { IDisposable, DisposableStore, toDisposable } from "./Lifecycle";
+
+class Listener<T> {
+  func(T)->void fn;
+  init(func(T)->void fn) {
+    this.fn = fn;
+  }
+}
+
+export class Emitter<T> extends IDisposable {
+  Listener<T>[] _listeners = [];
+  bool _disposed = false;
+  func(func(T)->void)->IDisposable event;
+  init() {
+    super();
+    this.event = (func(T)->void listener) => this._subscribe(listener);
+  }
+  IDisposable _subscribe(func(T)->void listener) {
+    if (this._disposed) {
+      return toDisposable(() => { });
+    }
+    Listener<T> entry = new Listener(listener);
+    this._listeners = this._listeners.slice(0);
+    this._listeners.push(entry);
+    return toDisposable(() => {
+      int idx = this._listeners.indexOf(entry);
+      if (idx != -1) {
+        this._listeners = this._listeners.slice(0);
+        this._listeners.splice(idx, 1);
+      }
+    });
+  }
+  bool hasListeners() {
+    return this._listeners.length > 0;
+  }
+  void fire(T e) {
+    if (this._disposed || this._listeners.length == 0) {
+      return;
+    }
+    Listener<T>[] listeners = this._listeners;
+    int len = listeners.length;
+    for (int i = 0; i < len; i++) {
+      listeners[i].fn(e);
+    }
+  }
+  override void dispose() {
+    if (this._disposed) {
+      return;
+    }
+    this._disposed = true;
+    this._listeners = [];
+  }
+}
+
+// EventUtils.forward
+export IDisposable forwardEvent<T>(func(func(T)->void)->IDisposable from, Emitter<T> to) {
+  return from((T e) => to.fire(e));
+}
+
+// EventUtils.map
+export func(func(O)->void)->IDisposable mapEvent<I, O>(func(func(I)->void)->IDisposable event, func(I)->O map) {
+  return (func(O)->void listener) => event((I i) => listener(map(i)));
+}
+
+// EventUtils.any
+export func(func(T)->void)->IDisposable anyEvent<T>((func(func(T)->void)->IDisposable)[] events) {
+  return (func(T)->void listener) => {
+    DisposableStore store = new DisposableStore();
+    for (func(func(T)->void)->IDisposable ev of events) {
+      store.add(ev(listener));
+    }
+    IDisposable r = store;
+    return r;
+  };
+}
+
+class VoidListener {
+  func()->void fn;
+  init(func()->void fn) {
+    this.fn = fn;
+  }
+}
+
+// Emitter<void>: the language has no `void` type argument, so events without a payload use this.
+export class VoidEmitter extends IDisposable {
+  VoidListener[] _listeners = [];
+  bool _disposed = false;
+  func(func()->void)->IDisposable event;
+  init() {
+    super();
+    this.event = (func()->void listener) => this._subscribe(listener);
+  }
+  IDisposable _subscribe(func()->void listener) {
+    if (this._disposed) {
+      return toDisposable(() => { });
+    }
+    VoidListener entry = new VoidListener(listener);
+    this._listeners = this._listeners.slice(0);
+    this._listeners.push(entry);
+    return toDisposable(() => {
+      int idx = this._listeners.indexOf(entry);
+      if (idx != -1) {
+        this._listeners = this._listeners.slice(0);
+        this._listeners.splice(idx, 1);
+      }
+    });
+  }
+  bool hasListeners() {
+    return this._listeners.length > 0;
+  }
+  void fire() {
+    if (this._disposed || this._listeners.length == 0) {
+      return;
+    }
+    VoidListener[] listeners = this._listeners;
+    int len = listeners.length;
+    for (int i = 0; i < len; i++) {
+      listeners[i].fn();
+    }
+  }
+  override void dispose() {
+    if (this._disposed) {
+      return;
+    }
+    this._disposed = true;
+    this._listeners = [];
+  }
+}
+
+export IDisposable forwardVoidEvent(func(func()->void)->IDisposable from, VoidEmitter to) {
+  return from(() => to.fire());
+}

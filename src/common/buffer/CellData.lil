@@ -1,0 +1,99 @@
+// Port of src/common/buffer/CellData.ts. CellData is also the public IBufferCell.
+import { CharData } from "./Types";
+import { stringFromCodePoint } from "../input/TextDecoder";
+import { Content } from "./Constants";
+import { AttributeData, ExtendedAttrs } from "./AttributeData";
+
+export class CellData extends AttributeData {
+  int content = 0;
+  string combinedData = "";
+  init() {
+    super();
+  }
+
+  int isCombined() {
+    return this.content & Content.IS_COMBINED_MASK;
+  }
+  int getWidth() {
+    return this.content >> Content.WIDTH_SHIFT;
+  }
+  string getChars() {
+    if ((this.content & Content.IS_COMBINED_MASK) != 0) {
+      return this.combinedData;
+    }
+    if ((this.content & Content.CODEPOINT_MASK) != 0) {
+      return stringFromCodePoint(this.content & Content.CODEPOINT_MASK);
+    }
+    return "";
+  }
+  int getCode() {
+    if (this.isCombined() != 0) {
+      return this.combinedData.charCodeAt(this.combinedData.length - 1) | 0;
+    }
+    return this.content & Content.CODEPOINT_MASK;
+  }
+  void setFromCharData(CharData value) {
+    this.fg = value.attr;
+    this.bg = 0;
+    bool combined = false;
+    string chars = value.chars;
+    if (chars.length > 2) {
+      combined = true;
+    } else {
+      if (chars.length == 2) {
+        int code = chars.charCodeAt(0) | 0;
+        if (0xD800 <= code && code <= 0xDBFF) {
+          int second = chars.charCodeAt(1) | 0;
+          if (0xDC00 <= second && second <= 0xDFFF) {
+            this.content = ((code - 0xD800) * 0x400 + second - 0xDC00 + 0x10000) | (value.width << Content.WIDTH_SHIFT);
+          } else {
+            combined = true;
+          }
+        } else {
+          combined = true;
+        }
+      } else {
+        this.content = (chars.charCodeAt(0) | 0) | (value.width << Content.WIDTH_SHIFT);
+      }
+    }
+    if (combined) {
+      this.combinedData = chars;
+      this.content = Content.IS_COMBINED_MASK | (value.width << Content.WIDTH_SHIFT);
+    }
+  }
+  CharData getAsCharData() {
+    return new CharData(this.fg, this.getChars(), this.getWidth(), this.getCode());
+  }
+  bool attributesEquals(CellData other) {
+    if (this.getFgColorMode() != other.getFgColorMode() || this.getFgColor() != other.getFgColor()) { return false; }
+    if (this.getBgColorMode() != other.getBgColorMode() || this.getBgColor() != other.getBgColor()) { return false; }
+    if (this.isInverse() != other.isInverse()) { return false; }
+    if (this.isBold() != other.isBold()) { return false; }
+    if (this.isUnderline() != other.isUnderline()) { return false; }
+    if (this.isUnderline() != 0) {
+      if (this.getUnderlineStyle() != other.getUnderlineStyle()) { return false; }
+      bool thisDefault = this.isUnderlineColorDefault();
+      bool otherDefault = other.isUnderlineColorDefault();
+      if (!(thisDefault && otherDefault)) {
+        if (thisDefault != otherDefault) { return false; }
+        if (this.getUnderlineColor() != other.getUnderlineColor()) { return false; }
+        if (this.getUnderlineColorMode() != other.getUnderlineColorMode()) { return false; }
+      }
+    }
+    if (this.isOverline() != other.isOverline()) { return false; }
+    if (this.isBlink() != other.isBlink()) { return false; }
+    if (this.isInvisible() != other.isInvisible()) { return false; }
+    if (this.isItalic() != other.isItalic()) { return false; }
+    if (this.isDim() != other.isDim()) { return false; }
+    if (this.isStrikethrough() != other.isStrikethrough()) { return false; }
+    return true;
+  }
+}
+
+export CellData cellFromCharData(CharData value) {
+  CellData obj = new CellData();
+  obj.setFromCharData(value);
+  return obj;
+}
+
+export constructor CellData;

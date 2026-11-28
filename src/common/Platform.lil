@@ -1,0 +1,93 @@
+// Port of src/common/Platform.ts. Values are computed once, on first use.
+extern JsValue globalThis;
+
+class PlatformInfo {
+  bool isNode;
+  string userAgent;
+  string platform;
+  init() {
+    JsValue proc = globalThis.process;
+    JsValue nav = globalThis.navigator;
+    bool hasNav = nav != undefined && nav != null;
+    string ua = if (hasNav && typeof nav.userAgent == "string") { nav.userAgent as string } else { "" };
+    this.isNode = proc != undefined && proc != null && typeof proc.title != "undefined" && (!hasNav || ua.startsWith("Node.js/"));
+    this.userAgent = if (this.isNode) { "node" } else { ua };
+    string pf = if (hasNav && typeof nav.platform == "string") { nav.platform as string } else { "" };
+    this.platform = if (this.isNode) { "node" } else { pf };
+  }
+}
+
+PlatformInfo? _info = null;
+
+PlatformInfo info() {
+  PlatformInfo? i = _info;
+  if (i != null) {
+    return i;
+  }
+  PlatformInfo created = new PlatformInfo();
+  _info = created;
+  return created;
+}
+
+export bool isNode() {
+  return info().isNode;
+}
+
+export string userAgent() {
+  return info().userAgent;
+}
+
+export bool isFirefox() {
+  return info().userAgent.includes("Firefox");
+}
+
+export bool isChrome() {
+  return info().userAgent.includes("Chrome");
+}
+
+export bool isLegacyEdge() {
+  return info().userAgent.includes("Edge");
+}
+
+export bool isSafari() {
+  return new Regex("^((?!chrome|android).)*safari", "i").test(info().userAgent);
+}
+
+export int getSafariVersion() {
+  if (!isSafari()) {
+    return 0;
+  }
+  JsValue m = (info().userAgent as JsValue).match(new Regex("Version\\/(\\d+)", "") as JsValue);
+  if (m == null || m.length < 2) {
+    return 0;
+  }
+  return parseIntJs(m[1]);
+}
+
+extern int parseInt(JsValue s, int radix);
+
+int parseIntJs(JsValue s) {
+  return parseInt(s, 10);
+}
+
+export bool isMac() {
+  string p = info().platform;
+  return p == "Macintosh" || p == "MacIntel" || p == "MacPPC" || p == "Mac68K";
+}
+
+export bool isWindows() {
+  string p = info().platform;
+  return p == "Windows" || p == "Win16" || p == "Win32" || p == "WinCE";
+}
+
+export bool isLinux() {
+  return info().platform.indexOf("Linux") >= 0;
+}
+
+export bool isChromeOS() {
+  return new Regex("\\bCrOS\\b", "").test(info().userAgent);
+}
+
+export float getZoomFactor(JsValue targetWindow) {
+  return 1;
+}

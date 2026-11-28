@@ -1,0 +1,17 @@
+// Port of the data types of src/common/buffer/Types.ts. TS interfaces are implemented by the
+// concrete classes directly (IBufferLine is BufferLine, ICellData is CellData, ...); only the
+// tuple CharData needs a type of its own.
+
+// CharData: [attr, char, width, code] in upstream.
+export class CharData {
+  int attr;
+  string chars;
+  int width;
+  int code;
+  init(int attr, string chars, int width, int code) {
+    this.attr = attr;
+    this.chars = chars;
+    this.width = width;
+    this.code = code;
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "@itslil/xterm",
+  "version": "6.1.0-beta.336",
+  "private": false,
+  "type": "module",
+  "devDependencies": {
+    "@xterm/addon-fit": "^0.12.0-beta.334",
+    "@xterm/addon-search": "^0.17.0-beta.332",
+    "@xterm/addon-serialize": "^0.15.0-beta.332",
+    "@xterm/addon-unicode11": "^0.10.0-beta.332",
+    "@xterm/addon-web-links": "^0.13.0-beta.332",
+    "@xterm/headless": "^6.1.0-beta.336",
+    "@xterm/xterm": "^6.1.0-beta.336"
+  }
+}

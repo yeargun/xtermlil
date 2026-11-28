@@ -1,0 +1,191 @@
+// Port of src/common/buffer/AttributeData.ts.
+import { Attributes, FgFlags, BgFlags, UnderlineStyle, ExtFlags } from "./Constants";
+
+// IColorRGB is [r, g, b].
+export int[] toColorRGB(int value) {
+  return [(value >>> Attributes.RED_SHIFT) & 255, (value >>> Attributes.GREEN_SHIFT) & 255, value & 255];
+}
+
+export int fromColorRGB(int[] value) {
+  return ((value[0] & 255) << Attributes.RED_SHIFT) | ((value[1] & 255) << Attributes.GREEN_SHIFT) | (value[2] & 255);
+}
+
+// Extended attributes (underline style/colour, url id, variant offset). TS getters/setters are
+// get*/set* methods; `payload` is kept for API parity (an opaque host value).
+export class ExtendedAttrs {
+  int _ext;
+  int _urlId;
+  JsValue payload = undefined;
+  init(int ext = 0, int urlId = 0) {
+    this._ext = ext;
+    this._urlId = urlId;
+  }
+  int getExt() {
+    if (this._urlId != 0) {
+      return (this._ext & (ExtFlags.UNDERLINE_STYLE ^ -1)) | (this.getUnderlineStyle() << 26);
+    }
+    return this._ext;
+  }
+  void setExt(int value) {
+    this._ext = value;
+  }
+  int getUnderlineStyle() {
+    if (this._urlId != 0) {
+      return UnderlineStyle.DASHED;
+    }
+    return (this._ext & ExtFlags.UNDERLINE_STYLE) >> 26;
+  }
+  void setUnderlineStyle(int value) {
+    this._ext &= (ExtFlags.UNDERLINE_STYLE ^ -1);
+    this._ext |= (value << 26) & ExtFlags.UNDERLINE_STYLE;
+  }
+  int getUnderlineColor() {
+    return this._ext & (Attributes.CM_MASK | Attributes.RGB_MASK);
+  }
+  void setUnderlineColor(int value) {
+    this._ext &= ((Attributes.CM_MASK | Attributes.RGB_MASK) ^ -1);
+    this._ext |= value & (Attributes.CM_MASK | Attributes.RGB_MASK);
+  }
+  int getUrlId() {
+    return this._urlId;
+  }
+  void setUrlId(int value) {
+    this._urlId = value;
+  }
+  int getUnderlineVariantOffset() {
+    int val = (this._ext & ExtFlags.VARIANT_OFFSET) >> 29;
+    if (val < 0) {
+      return val ^ -8;
+    }
+    return val;
+  }
+  void setUnderlineVariantOffset(int value) {
+    this._ext &= (ExtFlags.VARIANT_OFFSET ^ -1);
+    this._ext |= (value << 29) & ExtFlags.VARIANT_OFFSET;
+  }
+  ExtendedAttrs clone() {
+    ExtendedAttrs c = new ExtendedAttrs(this._ext, this._urlId);
+    c.payload = this.payload;
+    return c;
+  }
+  bool isEmpty() {
+    return this.getUnderlineStyle() == UnderlineStyle.NONE && this._urlId == 0 && this.payload === undefined;
+  }
+}
+
+// The public IBufferCell predicates return numbers (non-zero = set), as upstream.
+export class AttributeData {
+  int fg = 0;
+  int bg = 0;
+  ExtendedAttrs extended = new ExtendedAttrs();
+
+  AttributeData clone() {
+    AttributeData n = new AttributeData();
+    n.fg = this.fg;
+    n.bg = this.bg;
+    n.extended = this.extended.clone();
+    return n;
+  }
+
+  int isInverse() { return this.fg & FgFlags.INVERSE; }
+  int isBold() { return this.fg & FgFlags.BOLD; }
+  int isUnderline() {
+    if (this.hasExtendedAttrs() != 0 && this.extended.getUnderlineStyle() != UnderlineStyle.NONE) {
+      return 1;
+    }
+    return this.fg & FgFlags.UNDERLINE;
+  }
+  int isBlink() { return this.fg & FgFlags.BLINK; }
+  int isInvisible() { return this.fg & FgFlags.INVISIBLE; }
+  int isItalic() { return this.bg & BgFlags.ITALIC; }
+  int isDim() { return this.bg & BgFlags.DIM; }
+  int isStrikethrough() { return this.fg & FgFlags.STRIKETHROUGH; }
+  int isProtected() { return this.bg & BgFlags.PROTECTED; }
+  int isOverline() { return this.bg & BgFlags.OVERLINE; }
+
+  int getFgColorMode() { return this.fg & Attributes.CM_MASK; }
+  int getBgColorMode() { return this.bg & Attributes.CM_MASK; }
+  bool isFgRGB() { return (this.fg & Attributes.CM_MASK) == Attributes.CM_RGB; }
+  bool isBgRGB() { return (this.bg & Attributes.CM_MASK) == Attributes.CM_RGB; }
+  bool isFgPalette() { return (this.fg & Attributes.CM_MASK) == Attributes.CM_P16 || (this.fg & Attributes.CM_MASK) == Attributes.CM_P256; }
+  bool isBgPalette() { return (this.bg & Attributes.CM_MASK) == Attributes.CM_P16 || (this.bg & Attributes.CM_MASK) == Attributes.CM_P256; }
+  bool isFgDefault() { return (this.fg & Attributes.CM_MASK) == 0; }
+  bool isBgDefault() { return (this.bg & Attributes.CM_MASK) == 0; }
+  bool isAttributeDefault() { return this.fg == 0 && this.bg == 0; }
+
+  int getFgColor() {
+    int cm = this.fg & Attributes.CM_MASK;
+    if (cm == Attributes.CM_P16 || cm == Attributes.CM_P256) { return this.fg & Attributes.PCOLOR_MASK; }
+    if (cm == Attributes.CM_RGB) { return this.fg & Attributes.RGB_MASK; }
+    return -1;
+  }
+  int getBgColor() {
+    int cm = this.bg & Attributes.CM_MASK;
+    if (cm == Attributes.CM_P16 || cm == Attributes.CM_P256) { return this.bg & Attributes.PCOLOR_MASK; }
+    if (cm == Attributes.CM_RGB) { return this.bg & Attributes.RGB_MASK; }
+    return -1;
+  }
+
+  int hasExtendedAttrs() {
+    return this.bg & BgFlags.HAS_EXTENDED;
+  }
+  void updateExtended() {
+    if (this.extended.isEmpty()) {
+      this.bg &= (BgFlags.HAS_EXTENDED ^ -1);
+    } else {
+      this.bg |= BgFlags.HAS_EXTENDED;
+    }
+  }
+  bool _hasUnderlineColor() {
+    return (this.bg & BgFlags.HAS_EXTENDED) != 0 && (this.extended.getUnderlineColor() ^ -1) != 0;
+  }
+  int getUnderlineColor() {
+    if (this._hasUnderlineColor()) {
+      int uc = this.extended.getUnderlineColor();
+      int cm = uc & Attributes.CM_MASK;
+      if (cm == Attributes.CM_P16 || cm == Attributes.CM_P256) { return uc & Attributes.PCOLOR_MASK; }
+      if (cm == Attributes.CM_RGB) { return uc & Attributes.RGB_MASK; }
+      return this.getFgColor();
+    }
+    return this.getFgColor();
+  }
+  int getUnderlineColorMode() {
+    if (this._hasUnderlineColor()) {
+      return this.extended.getUnderlineColor() & Attributes.CM_MASK;
+    }
+    return this.getFgColorMode();
+  }
+  bool isUnderlineColorRGB() {
+    if (this._hasUnderlineColor()) {
+      return (this.extended.getUnderlineColor() & Attributes.CM_MASK) == Attributes.CM_RGB;
+    }
+    return this.isFgRGB();
+  }
+  bool isUnderlineColorPalette() {
+    if (this._hasUnderlineColor()) {
+      int cm = this.extended.getUnderlineColor() & Attributes.CM_MASK;
+      return cm == Attributes.CM_P16 || cm == Attributes.CM_P256;
+    }
+    return this.isFgPalette();
+  }
+  bool isUnderlineColorDefault() {
+    if (this._hasUnderlineColor()) {
+      return (this.extended.getUnderlineColor() & Attributes.CM_MASK) == 0;
+    }
+    return this.isFgDefault();
+  }
+  int getUnderlineStyle() {
+    if ((this.fg & FgFlags.UNDERLINE) != 0) {
+      if ((this.bg & BgFlags.HAS_EXTENDED) != 0) {
+        return this.extended.getUnderlineStyle();
+      }
+      return UnderlineStyle.SINGLE;
+    }
+    return UnderlineStyle.NONE;
+  }
+  int getUnderlineVariantOffset() {
+    return this.extended.getUnderlineVariantOffset();
+  }
+}
+
+export constructor AttributeData;

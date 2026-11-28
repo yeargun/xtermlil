@@ -1,0 +1,140 @@
+// Host bindings shared by every module of the port (JavaScript globals), plus small int helpers
+// the language has no built-in spelling for.
+
+extern class StringConstructor {
+  string fromCharCode(int code);
+  string fromCodePoint(int code);
+}
+extern StringConstructor String;
+
+extern class ObjectConstructor {
+  void defineProperty(JsValue target, JsValue key, JsValue descriptor);
+  string[] keys(JsValue target);
+  JsValue freeze(JsValue target);
+  JsValue create(JsValue proto);
+  JsValue assign(JsValue target, JsValue source);
+}
+extern ObjectConstructor Object;
+
+extern class ArrayConstructor {
+  bool isArray(JsValue value);
+}
+extern ArrayConstructor Array;
+
+extern class DateConstructor {
+  float now();
+}
+extern DateConstructor Date;
+
+extern JsValue setTimeout(func()->void callback, float delay = 0);
+extern void clearTimeout(JsValue handle);
+extern JsValue setInterval(func()->void callback, float delay = 0);
+extern void clearInterval(JsValue handle);
+extern void queueMicrotask(func()->void callback);
+
+export string charFromCode(int code) {
+  return String.fromCharCode(code);
+}
+
+export string codePointToString(int code) {
+  return String.fromCodePoint(code);
+}
+
+export int imin(int a, int b) {
+  return if (a < b) { a } else { b };
+}
+
+export int imax(int a, int b) {
+  return if (a > b) { a } else { b };
+}
+
+export int iclamp(int v, int lo, int hi) {
+  return imax(lo, imin(v, hi));
+}
+
+// JavaScript's Math.floor for a number that fits int32.
+export int ifloor(float v) {
+  return v.floor().toInt();
+}
+
+export float now() {
+  return Date.now();
+}
+
+export JsValue timeout(func()->void callback, float delay) {
+  return setTimeout(callback, delay);
+}
+
+export void cancelTimeout(JsValue handle) {
+  clearTimeout(handle);
+}
+
+export JsValue interval(func()->void callback, float delay) {
+  return setInterval(callback, delay);
+}
+
+export void cancelInterval(JsValue handle) {
+  clearInterval(handle);
+}
+
+export void microtask(func()->void callback) {
+  queueMicrotask(callback);
+}
+
+export bool isArray(JsValue value) {
+  return Array.isArray(value);
+}
+
+export string[] objectKeys(JsValue value) {
+  return Object.keys(value);
+}
+
+// Installs a configurable accessor pair on a JavaScript object (what a TS `get`/`set` is).
+export void defineAccessor(JsValue target, string key, JsValue getter, JsValue setter) {
+  Object.defineProperty(target, key, object { get: getter, set: setter, configurable: true, enumerable: false });
+}
+
+// Installs a getter only.
+export void defineGetter(JsValue target, string key, JsValue getter) {
+  Object.defineProperty(target, key, object { get: getter, configurable: true, enumerable: false });
+}
+
+// Installs a non-enumerable data property.
+export void defineValue(JsValue target, string key, JsValue value) {
+  Object.defineProperty(target, key, object { value: value, writable: true, configurable: true, enumerable: false });
+}
+
+extern JsValue Error;
+extern class Console {
+  void error(JsValue a);
+  void warn(JsValue a);
+  void log(JsValue a);
+  void info(JsValue a);
+  void debug(JsValue a);
+}
+extern Console console;
+
+// `new Error(message)`: throw it with `throw newError("...")`.
+export JsValue newError(string message) {
+  return JS.construct(Error, message);
+}
+
+export void consoleError(JsValue a) {
+  console.error(a);
+}
+
+export void consoleWarn(JsValue a) {
+  console.warn(a);
+}
+
+export void consoleLog(JsValue a) {
+  console.log(a);
+}
+
+export void consoleInfo(JsValue a) {
+  console.info(a);
+}
+
+export void consoleDebug(JsValue a) {
+  console.debug(a);
+}

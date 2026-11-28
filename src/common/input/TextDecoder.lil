@@ -1,0 +1,27 @@
+// Port of src/common/input/TextDecoder.ts.
+import { charFromCode } from "../Host";
+
+// Convert a UTF32 codepoint into a JS string (no sanity checks, as upstream).
+export string stringFromCodePoint(int codePoint) {
+  if (codePoint > 0xFFFF) {
+    int c = codePoint - 0x10000;
+    return charFromCode((c >> 10) + 0xD800) + charFromCode((c % 0x400) + 0xDC00);
+  }
+  return charFromCode(codePoint);
+}
+
+// Convert UTF32 char codes into a JS string.
+export string utf32ToString(Uint32Array data, int start = 0, int end = -1) {
+  int stop = if (end < 0) { data.length } else { end };
+  string result = "";
+  for (int i = start; i < stop; i++) {
+    int codepoint = data[i];
+    if (codepoint > 0xFFFF) {
+      codepoint -= 0x10000;
+      result += charFromCode((codepoint >> 10) + 0xD800) + charFromCode((codepoint % 0x400) + 0xDC00);
+    } else {
+      result += charFromCode(codepoint);
+    }
+  }
+  return result;
+}

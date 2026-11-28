@@ -1,0 +1,123 @@
+// Port of src/common/Lifecycle.ts. IDisposable is a sealed base class with a virtual dispose().
+
+export sealed class IDisposable {
+  virtual void dispose() { }
+}
+
+class FnDisposable extends IDisposable {
+  func()->void fn;
+  bool done = false;
+  init(func()->void fn) {
+    super();
+    this.fn = fn;
+  }
+  override void dispose() {
+    if (!this.done) {
+      this.done = true;
+      this.fn();
+    }
+  }
+}
+
+export IDisposable toDisposable(func()->void fn) {
+  return new FnDisposable(fn);
+}
+
+export IDisposable noneDisposable() {
+  return new IDisposable();
+}
+
+export void disposeAll(IDisposable[] list) {
+  for (IDisposable d of list) {
+    d.dispose();
+  }
+}
+
+export IDisposable combinedDisposable(IDisposable[] list) {
+  return toDisposable(() => disposeAll(list));
+}
+
+export class DisposableStore extends IDisposable {
+  IDisposable[] _disposables = [];
+  bool _isDisposed = false;
+  init() {
+    super();
+  }
+  bool isDisposed() {
+    return this._isDisposed;
+  }
+  IDisposable add(IDisposable o) {
+    if (this._isDisposed) {
+      o.dispose();
+    } else {
+      if (this._disposables.indexOf(o) < 0) {
+        this._disposables.push(o);
+      }
+    }
+    return o;
+  }
+  override void dispose() {
+    if (this._isDisposed) {
+      return;
+    }
+    this._isDisposed = true;
+    this.clear();
+  }
+  void clear() {
+    IDisposable[] list = this._disposables;
+    this._disposables = [];
+    for (IDisposable d of list) {
+      d.dispose();
+    }
+  }
+}
+
+// Base class of disposable services/components: register children with _register.
+export class Disposable extends IDisposable {
+  DisposableStore _store = new DisposableStore();
+  init() {
+    super();
+  }
+  override void dispose() {
+    this._store.dispose();
+  }
+  IDisposable _register(IDisposable o) {
+    return this._store.add(o);
+  }
+}
+
+// MutableDisposable<T> without generics on the value: holds one IDisposable.
+export class MutableDisposable extends IDisposable {
+  IDisposable? _value = null;
+  bool _isDisposed = false;
+  init() {
+    super();
+  }
+  IDisposable? getValue() {
+    if (this._isDisposed) {
+      return null;
+    }
+    return this._value;
+  }
+  void setValue(IDisposable? value) {
+    if (this._isDisposed || value == this._value) {
+      return;
+    }
+    IDisposable? old = this._value;
+    if (old != null) {
+      old.dispose();
+    }
+    this._value = value;
+  }
+  void clear() {
+    this.setValue(null);
+  }
+  override void dispose() {
+    this._isDisposed = true;
+    IDisposable? old = this._value;
+    if (old != null) {
+      old.dispose();
+    }
+    this._value = null;
+  }
+}

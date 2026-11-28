@@ -1,0 +1,125 @@
+// Port of src/common/buffer/Constants.ts. TypeScript `const enum`s are const shapes: reads such
+// as `Content.CODEPOINT_MASK` fold to literals.
+
+export const int DEFAULT_COLOR = 0;
+export const int DEFAULT_ATTR = (0 << 18) | (0 << 9) | (256 << 0);
+export const int DEFAULT_EXT = 0;
+
+export const int CHAR_DATA_ATTR_INDEX = 0;
+export const int CHAR_DATA_CHAR_INDEX = 1;
+export const int CHAR_DATA_WIDTH_INDEX = 2;
+export const int CHAR_DATA_CODE_INDEX = 3;
+
+export const string NULL_CELL_CHAR = "";
+export const int NULL_CELL_WIDTH = 1;
+export const int NULL_CELL_CODE = 0;
+
+export const string WHITESPACE_CELL_CHAR = " ";
+export const int WHITESPACE_CELL_WIDTH = 1;
+export const int WHITESPACE_CELL_CODE = 32;
+
+export shape ContentT {
+  data int CODEPOINT_MASK;
+  data int IS_COMBINED_MASK;
+  data int HAS_CONTENT_MASK;
+  data int WIDTH_MASK;
+  data int WIDTH_SHIFT;
+}
+export const ContentT Content = ContentT{
+  CODEPOINT_MASK: 0x1FFFFF,
+  IS_COMBINED_MASK: 0x200000,
+  HAS_CONTENT_MASK: 0x3FFFFF,
+  WIDTH_MASK: 0xC00000,
+  WIDTH_SHIFT: 22
+};
+
+export shape AttributesT {
+  data int BLUE_MASK;
+  data int BLUE_SHIFT;
+  data int PCOLOR_MASK;
+  data int PCOLOR_SHIFT;
+  data int GREEN_MASK;
+  data int GREEN_SHIFT;
+  data int RED_MASK;
+  data int RED_SHIFT;
+  data int CM_MASK;
+  data int CM_DEFAULT;
+  data int CM_P16;
+  data int CM_P256;
+  data int CM_RGB;
+  data int RGB_MASK;
+}
+export const AttributesT Attributes = AttributesT{
+  BLUE_MASK: 0xFF,
+  BLUE_SHIFT: 0,
+  PCOLOR_MASK: 0xFF,
+  PCOLOR_SHIFT: 0,
+  GREEN_MASK: 0xFF00,
+  GREEN_SHIFT: 8,
+  RED_MASK: 0xFF0000,
+  RED_SHIFT: 16,
+  CM_MASK: 0x3000000,
+  CM_DEFAULT: 0,
+  CM_P16: 0x1000000,
+  CM_P256: 0x2000000,
+  CM_RGB: 0x3000000,
+  RGB_MASK: 0xFFFFFF
+};
+
+export shape FgFlagsT {
+  data int INVERSE;
+  data int BOLD;
+  data int UNDERLINE;
+  data int BLINK;
+  data int INVISIBLE;
+  data int STRIKETHROUGH;
+}
+export const FgFlagsT FgFlags = FgFlagsT{
+  INVERSE: 0x4000000,
+  BOLD: 0x8000000,
+  UNDERLINE: 0x10000000,
+  BLINK: 0x20000000,
+  INVISIBLE: 0x40000000,
+  STRIKETHROUGH: 1 << 31
+};
+
+export shape BgFlagsT {
+  data int ITALIC;
+  data int DIM;
+  data int HAS_EXTENDED;
+  data int PROTECTED;
+  data int OVERLINE;
+}
+export const BgFlagsT BgFlags = BgFlagsT{
+  ITALIC: 0x4000000,
+  DIM: 0x8000000,
+  HAS_EXTENDED: 0x10000000,
+  PROTECTED: 0x20000000,
+  OVERLINE: 0x40000000
+};
+
+export shape ExtFlagsT {
+  data int UNDERLINE_STYLE;
+  data int VARIANT_OFFSET;
+}
+export const ExtFlagsT ExtFlags = ExtFlagsT{
+  UNDERLINE_STYLE: 0x1C000000,
+  VARIANT_OFFSET: 7 << 29
+};
+
+export shape UnderlineStyleT {
+  data int NONE;
+  data int SINGLE;
+  data int DOUBLE;
+  data int CURLY;
+  data int DOTTED;
+  data int DASHED;
+}
+export const UnderlineStyleT UnderlineStyle = UnderlineStyleT{
+  NONE: 0,
+  SINGLE: 1,
+  DOUBLE: 2,
+  CURLY: 3,
+  DOTTED: 4,
+  DASHED: 5
+};
