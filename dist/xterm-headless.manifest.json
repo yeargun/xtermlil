@@ -1,0 +1,765 @@
+{
+  "version": 3,
+  "codec": "brotli",
+  "outputs": [
+    {
+      "mode": "single",
+      "format": "cjs",
+      "entries": [
+        {
+          "name": "headless",
+          "file": "xterm-headless.cjs",
+          "dynamic": false,
+          "closure": [
+            "xterm-headless.cjs"
+          ],
+          "row": 32484,
+          "raw_row": 147837
+        }
+      ],
+      "files": [
+        {
+          "file": "xterm-headless.cjs",
+          "role": "entry",
+          "source_map_for": null,
+          "label": [
+            "headless"
+          ],
+          "modules": [
+            "../headless/public/Terminal.lil",
+            "../headless/Terminal.lil",
+            "../common/CoreTerminal.lil",
+            "../common/Lifecycle.lil",
+            "../common/Event.lil",
+            "../common/Host.lil",
+            "../common/services/OptionsService.lil",
+            "../common/Platform.lil",
+            "../common/services/LogService.lil",
+            "../common/services/BufferService.lil",
+            "../common/buffer/AttributeData.lil",
+            "../common/buffer/Constants.lil",
+            "../common/buffer/BufferLine.lil",
+            "../common/buffer/CellData.lil",
+            "../common/buffer/Types.lil",
+            "../common/input/TextDecoder.lil",
+            "../common/buffer/Buffer.lil",
+            "../common/CircularList.lil",
+            "../common/TaskQueue.lil",
+            "../common/buffer/BufferReflow.lil",
+            "../common/buffer/Marker.lil",
+            "../common/buffer/BufferSet.lil",
+            "../common/services/CoreService.lil",
+            "../common/services/MouseStateService.lil",
+            "../common/services/UnicodeService.lil",
+            "../common/services/CharsetService.lil",
+            "../common/services/OscLinkService.lil",
+            "../common/input/UnicodeV6.lil",
+            "../common/input/WriteBuffer.lil",
+            "../common/Async.lil",
+            "../common/InputHandler.lil",
+            "../common/data/Charsets.lil",
+            "../common/parser/EscapeSequenceParser.lil",
+            "../common/parser/Types.lil",
+            "../common/parser/Params.lil",
+            "../common/parser/OscParser.lil",
+            "../common/StringBuilder.lil",
+            "../common/parser/DcsParser.lil",
+            "../common/parser/ApcParser.lil",
+            "../common/input/XParseColor.lil",
+            "../common/WindowsMode.lil",
+            "../common/public/BufferNamespaceApi.lil",
+            "../common/public/BufferApiView.lil",
+            "../common/public/BufferLineApiView.lil",
+            "../common/public/JsApi.lil",
+            "../common/public/ParserApi.lil",
+            "../common/public/UnicodeApi.lil",
+            "../common/public/AddonManager.lil",
+            "../common/public/MarkerApi.lil"
+          ],
+          "anchored": true,
+          "imports": [],
+          "dynamic_imports": [],
+          "bytes": 147837,
+          "codec_bytes": 32484,
+          "sha256": "7c5aed228cd29de152d3699545769dd60f28204b471e6e139432c315842f69ea"
+        }
+      ],
+      "side_effects": [
+        "xterm-headless.cjs"
+      ],
+      "codec_total": 32484,
+      "rows_total": 32484,
+      "setters": 0,
+      "output": "primary",
+      "codec": "brotli",
+      "codec_settings": {
+        "brotli": {
+          "quality": 11,
+          "window": 22,
+          "mode": "generic"
+        },
+        "gzip": {
+          "level": 9,
+          "window": 15
+        }
+      },
+      "policy_fingerprint": [
+        100,
+        101,
+        218,
+        213,
+        174,
+        195,
+        213,
+        149,
+        190,
+        120,
+        82,
+        19,
+        10,
+        37,
+        146,
+        70,
+        185,
+        38,
+        62,
+        132,
+        57,
+        146,
+        228,
+        121,
+        219,
+        73,
+        102,
+        134,
+        98,
+        117,
+        245,
+        253
+      ]
+    }
+  ],
+  "source_sha256": "047318511caec70b9bca27032eb96de18648eeed32407bb60bc8f4ed92545f17",
+  "inputs": {
+    "root": 0,
+    "entries": [
+      {
+        "name": "headless",
+        "module": 0
+      }
+    ],
+    "modules": [
+      {
+        "path": "/Users/yeargun/xtermlil/src/entries/headless.lil",
+        "bytes": 164,
+        "sha256": "a5ff0277e3ebd737a1948843e315fb33a3e9dc67a98e3bb51e0bd55cf0003aee",
+        "dependencies": [
+          1
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/headless/public/Terminal.lil",
+        "bytes": 10849,
+        "sha256": "3e35f11a2d20bcc0be0af8a211fcfccb87fd6bd880bd8382269677a89d90aac6",
+        "dependencies": [
+          2,
+          3,
+          10,
+          7,
+          21,
+          4,
+          44,
+          48,
+          49,
+          50,
+          51,
+          47,
+          6
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/headless/Terminal.lil",
+        "bytes": 4659,
+        "sha256": "5c5b85185b67d52eb47386983894913051e0495671a1a4a4f972fa050190913c",
+        "dependencies": [
+          3,
+          13,
+          17,
+          21,
+          5,
+          4,
+          31
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/CoreTerminal.lil",
+        "bytes": 13008,
+        "sha256": "e5b6e10dfa0342b60617d446f5ecda03a0a616b94b2f0ba4a1de8e72d98816ac",
+        "dependencies": [
+          4,
+          5,
+          6,
+          7,
+          9,
+          10,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          31,
+          22,
+          11,
+          35,
+          36,
+          43
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/Lifecycle.lil",
+        "bytes": 2577,
+        "sha256": "8ef3be0cb1868ed5c09be3830965931646541ea67b3a85b30254101e3cf3a9e0",
+        "dependencies": [],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/Event.lil",
+        "bytes": 3642,
+        "sha256": "9bee77ab889eb48c1384d21bf605c73505c998c74377b6e7006a4a3019f896bd",
+        "dependencies": [
+          4
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/Host.lil",
+        "bytes": 4196,
+        "sha256": "6142e27ac20f9ba0664c8a125d85f7def10b7e5611af6783de015c682f25f702",
+        "dependencies": [],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/services/OptionsService.lil",
+        "bytes": 14586,
+        "sha256": "c36e90f55f3aee48c17a17035e1d3a02c58f073b9945448711e6ab22cdad3bdc",
+        "dependencies": [
+          4,
+          5,
+          8,
+          6
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/Platform.lil",
+        "bytes": 2300,
+        "sha256": "5bbd6b962a3bc7aa434a9aa33266196f49715dd29922dbae602a2405d584d0dd",
+        "dependencies": [],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/services/LogService.lil",
+        "bytes": 3405,
+        "sha256": "b50a57cafbe26dd66e4e6828ecdbf02bb03915aa8d34b18ec169b7db9a0fbda3",
+        "dependencies": [
+          4,
+          7
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/services/BufferService.lil",
+        "bytes": 5738,
+        "sha256": "f1e35a87075b8f7c56f540ad0c3469a930e9b90d458669f9c629892f644bf461",
+        "dependencies": [
+          4,
+          5,
+          6,
+          11,
+          13,
+          17,
+          22,
+          7
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/buffer/AttributeData.lil",
+        "bytes": 6679,
+        "sha256": "3bf7743c85079fc22355c8486ecdc7e1a6a5b5c1d324dc455bb83338abf242e8",
+        "dependencies": [
+          12
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/buffer/Constants.lil",
+        "bytes": 2812,
+        "sha256": "94dae3e9ec803d6ff4783e9034fb524ede4b4d09a2c209be0f59a6295a246cce",
+        "dependencies": [],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/buffer/BufferLine.lil",
+        "bytes": 19573,
+        "sha256": "bd1d1c742a881c575ebaf28a41a93c92aabff4dc709765dcd10624799f9d5c55",
+        "dependencies": [
+          11,
+          14,
+          15,
+          12,
+          16
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/buffer/CellData.lil",
+        "bytes": 3643,
+        "sha256": "36a8269bb80e9a20f32b9d32bebf7265f8693ded676f922d3487d08d1a340b8f",
+        "dependencies": [
+          15,
+          16,
+          12,
+          11
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/buffer/Types.lil",
+        "bytes": 514,
+        "sha256": "a2283e4a870c28f72b1a65fdd1aaa4b88498027478bac7ed0c96dab283143819",
+        "dependencies": [],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/input/TextDecoder.lil",
+        "bytes": 8631,
+        "sha256": "7d4fcea372d1edddec11ee2b2e612032985b043b35e6bb2d5d96aa07ce3e6a15",
+        "dependencies": [
+          6
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/buffer/Buffer.lil",
+        "bytes": 25483,
+        "sha256": "619a9d282b5a38d6a8eb8ab7fe8aec8938bef7af9aa271b59595eb56fd220063",
+        "dependencies": [
+          18,
+          4,
+          19,
+          6,
+          11,
+          13,
+          20,
+          14,
+          15,
+          12,
+          21,
+          7,
+          10
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/CircularList.lil",
+        "bytes": 6192,
+        "sha256": "4a20b472a40ce56c4239bef473db80be8e91aeb07a62401e6747098a13f82091",
+        "dependencies": [
+          4,
+          5,
+          6
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/TaskQueue.lil",
+        "bytes": 5082,
+        "sha256": "2eaad5c287540e0a9e66c6337bdd37a17256b9f0b3c60e9d444ad57968e42847",
+        "dependencies": [
+          6
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/buffer/BufferReflow.lil",
+        "bytes": 7730,
+        "sha256": "49726108cb7e8e059cb7be5374bb5b9bec85e6759a2e951b8d5d0da648983de0",
+        "dependencies": [
+          13,
+          14,
+          18,
+          6
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/buffer/Marker.lil",
+        "bytes": 1096,
+        "sha256": "0dbf789278a882a0109d8faa2c988d682c6b2c4ceb8abb64260c52c19f62e45c",
+        "dependencies": [
+          4,
+          5
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/buffer/BufferSet.lil",
+        "bytes": 4300,
+        "sha256": "6f32f3d47faf2d35a70a46becc0626fb2eff9024cc4db677e086574519613cfd",
+        "dependencies": [
+          4,
+          5,
+          4,
+          11,
+          17,
+          7,
+          10
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/services/CoreService.lil",
+        "bytes": 5079,
+        "sha256": "337d8422a5cd8067bd594c3e2c24abb62d44f1d3b8265d567491ec7bc03f2764",
+        "dependencies": [
+          4,
+          5,
+          17,
+          10,
+          9,
+          7
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/services/MouseStateService.lil",
+        "bytes": 10751,
+        "sha256": "583b2ff7f34ae999ab8e968af3475bc60bc732d644f9fb9ae177ffb67a076e4a",
+        "dependencies": [
+          4,
+          5,
+          6
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/services/UnicodeService.lil",
+        "bytes": 4812,
+        "sha256": "ea95ac0148cc46d9bddd993c25d962f2362730fe1e8a17421fc9a8340b43f336",
+        "dependencies": [
+          5,
+          4,
+          6
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/services/CharsetService.lil",
+        "bytes": 986,
+        "sha256": "93b136881ac4f87df73f716dcae2b0230cf2b4e10b2b2a2352b896e3ad8ef2aa",
+        "dependencies": [],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/services/OscLinkService.lil",
+        "bytes": 3580,
+        "sha256": "81c97637880e5945bb3b8ea53d897ff111942f53bb1a517a6024f159c2e62401",
+        "dependencies": [
+          10,
+          17,
+          21
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/input/UnicodeV6.lil",
+        "bytes": 5271,
+        "sha256": "9e95581cccee0651baab8233b3c1dd4c8d644f44afdc97f37c2fefb06af63b2a",
+        "dependencies": [
+          25
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/input/WriteBuffer.lil",
+        "bytes": 11173,
+        "sha256": "3e5e3feae74e983e5805942e4455a908d3b45359f62ef2d88feebb870e60b2ec",
+        "dependencies": [
+          4,
+          5,
+          30,
+          6
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/Async.lil",
+        "bytes": 4314,
+        "sha256": "36f22f89f594b14a91b5b02b898a231385e905f6db9fff9d011282f6c39bb81e",
+        "dependencies": [
+          6,
+          4
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/InputHandler.lil",
+        "bytes": 108941,
+        "sha256": "7b9b04f24b8284d60a9f64878a0bd73460d79e086826bbd1ce4e326e0cb7c1dc",
+        "dependencies": [
+          4,
+          5,
+          32,
+          33,
+          34,
+          16,
+          13,
+          35,
+          36,
+          12,
+          14,
+          11,
+          17,
+          22,
+          10,
+          26,
+          23,
+          9,
+          7,
+          27,
+          24,
+          25,
+          38,
+          40,
+          41,
+          42,
+          6
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/data/EscapeSequences.lil",
+        "bytes": 2601,
+        "sha256": "733381fb02d991186047785b385fdedfee11d7d97fa97752e5b9983247ba7319",
+        "dependencies": [],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/data/Charsets.lil",
+        "bytes": 5296,
+        "sha256": "6919c921a5f82cb2ac2d730dd6ec63910cb561882ea5f056dc4b8f89d48672c4",
+        "dependencies": [],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/parser/EscapeSequenceParser.lil",
+        "bytes": 42852,
+        "sha256": "5d122603ab68ac9a87e7c2a228188b90d52d85755ebf340f0c4cb79a3333882e",
+        "dependencies": [
+          35,
+          37,
+          4,
+          6,
+          36,
+          38,
+          40,
+          41
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/parser/Types.lil",
+        "bytes": 5001,
+        "sha256": "a74d507dc5cc8ba7a83e16fc34e7efa066ce3f4ed4845082dc326097042dc8bf",
+        "dependencies": [
+          36
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/parser/Params.lil",
+        "bytes": 8393,
+        "sha256": "8a745b81c2bec17ad3b64464438d924a21d7680c85b01342d3cce53c243ff711",
+        "dependencies": [
+          6
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/parser/Constants.lil",
+        "bytes": 2265,
+        "sha256": "971f4b473b36d3f118fc915685b9a7393d41fc5ac70e93f1d17cfcc1ced2d19d",
+        "dependencies": [],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/parser/OscParser.lil",
+        "bytes": 7234,
+        "sha256": "b09631fb17eb1ddb11bffc46a182dc31ad4d466965cf8f1bd4148f48b693f27c",
+        "dependencies": [
+          35,
+          37,
+          16,
+          4,
+          39
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/StringBuilder.lil",
+        "bytes": 1306,
+        "sha256": "8856b3da21d266ee19fbfcfccf5dffbedc39b1383f9f93493f79354429a80b95",
+        "dependencies": [],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/parser/DcsParser.lil",
+        "bytes": 6320,
+        "sha256": "119ff023a7eb31d6928a08135c41aa3b3ea681b171a999b8c1c8f3a3997e9570",
+        "dependencies": [
+          35,
+          16,
+          36,
+          37,
+          4,
+          39
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/parser/ApcParser.lil",
+        "bytes": 6116,
+        "sha256": "228ffa2287f08f4a6b42578a258d61e3e19361cf48da7f473bc513a580e86fb8",
+        "dependencies": [
+          35,
+          37,
+          16,
+          4,
+          39
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/input/XParseColor.lil",
+        "bytes": 2820,
+        "sha256": "a9cb0611543ff08ad4b718a1c2343e1fb48e4b5e90b3671713dbd630eedb9b70",
+        "dependencies": [],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/WindowsMode.lil",
+        "bytes": 1298,
+        "sha256": "ecde921249443784e5ba1687e7a08828f991626e248468123eb10683a02f880b",
+        "dependencies": [
+          12,
+          10,
+          13,
+          15
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/public/BufferNamespaceApi.lil",
+        "bytes": 2639,
+        "sha256": "5e3042b832aa3d8c8547e26dc13f0809805feb085c420e99f01ae02b0b1a6d4b",
+        "dependencies": [
+          45,
+          3,
+          4,
+          5,
+          22,
+          6,
+          47
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/public/BufferApiView.lil",
+        "bytes": 1912,
+        "sha256": "ffded547a70d432c8ba579e1d72b8d24c7cc4b7cce3ebff98459f16d05ee9b06",
+        "dependencies": [
+          17,
+          13,
+          14,
+          46,
+          6
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/public/BufferLineApiView.lil",
+        "bytes": 2071,
+        "sha256": "5444bf0c8916f62236a6d15ae87a5fb9637d3a48e0bc39f4af835e6d449ec409",
+        "dependencies": [
+          13,
+          14,
+          6
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/public/JsApi.lil",
+        "bytes": 1729,
+        "sha256": "7a6724f018bb06d7795c339d4e19a67a23a01d5d4c9cd3938ebbb527ebaa2aa5",
+        "dependencies": [
+          4,
+          6
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/public/ParserApi.lil",
+        "bytes": 2316,
+        "sha256": "4d1a33426e7d5dacce53b49932f312b0582ff6b190599ea544fc6732450cb51c",
+        "dependencies": [
+          3,
+          35,
+          36,
+          47
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/public/UnicodeApi.lil",
+        "bytes": 1163,
+        "sha256": "2cef933635b70c156171b10378a6d287a6b87e54d3ca9e8f6d085390f29f0969",
+        "dependencies": [
+          3,
+          25,
+          6
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/public/AddonManager.lil",
+        "bytes": 1564,
+        "sha256": "a814219bf2bb502cadb503b8fa37e824378dfbcb36f54fa473b2a2b243001d35",
+        "dependencies": [
+          4,
+          6
+        ],
+        "dynamic_dependencies": []
+      },
+      {
+        "path": "/Users/yeargun/xtermlil/src/common/public/MarkerApi.lil",
+        "bytes": 1586,
+        "sha256": "f4c659537cfa1834b4b8c419c6714f85ec1bf17d40c87bc5f770b601017b5470",
+        "dependencies": [
+          21,
+          6,
+          47
+        ],
+        "dynamic_dependencies": []
+      }
+    ],
+    "host_modules": [],
+    "host_reserved": []
+  }
+}

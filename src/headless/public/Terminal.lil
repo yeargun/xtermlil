@@ -1,0 +1,301 @@
+// Port of src/headless/public/Terminal.ts: the public headless `Terminal` (xterm-headless.d.ts), a
+// published class. Upstream's getters (options, cols, rows, buffer, markers, modes, parser, unicode,
+// on*) are accessors installed on the prototype; events are subscribe functions returning
+// `{ dispose() }` (one function per event, cached). `_core` is the core terminal (own field, as
+// upstream). Markers are MarkerApi views; lines BufferLineApiView; cells CellData.
+import { Terminal as TerminalCore } from "../Terminal";
+import { IRenderEvent } from "../../common/CoreTerminal";
+import { IBufferResizeEvent } from "../../common/services/BufferService";
+import { OPTION_KEYS } from "../../common/services/OptionsService";
+import { Marker } from "../../common/buffer/Marker";
+import { Disposable } from "../../common/Lifecycle";
+import { BufferNamespaceApi } from "../../common/public/BufferNamespaceApi";
+import { ParserApi } from "../../common/public/ParserApi";
+import { UnicodeApi } from "../../common/public/UnicodeApi";
+import { AddonManager } from "../../common/public/AddonManager";
+import { MarkerApi, markerApi } from "../../common/public/MarkerApi";
+import { jsEvent, jsStringEvent, jsIntEvent, jsVoidEvent, verifyInteger } from "../../common/public/JsApi";
+import { defineAccessor, defineGetter, defineEnumerableAccessor, objectKeys, newError } from "../../common/Host";
+
+/**
+ * The set of options that only have an effect when set in the Terminal constructor.
+ */
+const string[] CONSTRUCTOR_ONLY_OPTIONS = ["cols", "rows"];
+
+export class Terminal extends Disposable {
+  TerminalCore _core;
+  AddonManager _addonManager;
+  ParserApi? _parser = null;
+  BufferNamespaceApi? _buffer = null;
+  JsValue _publicOptions;
+  Map<string, JsValue> _events = new Map();
+
+  init(JsValue options) {
+    super();
+
+    TerminalCore core = new TerminalCore(options);
+    this._core = core;
+    this._register(core);
+    this._addonManager = new AddonManager();
+    this._register(this._addonManager);
+
+    JsValue publicOptions = object { };
+    for (string propName of OPTION_KEYS) {
+      string key = propName;
+      func()->JsValue getter = () => core.options()[key];
+      func(JsValue)->void setter = (JsValue value) => {
+        Terminal_checkReadonlyOptions(key);
+        JS.set(core.options(), key, value);
+      };
+      defineEnumerableAccessor(publicOptions, key, getter as JsValue, setter as JsValue);
+    }
+    this._publicOptions = publicOptions;
+  }
+
+  void _checkProposedApi() {
+    if (!this._core.optionsService.rawOptions.allowProposedApi) {
+      throw newError("You must set the allowProposedApi option to true to use proposed API");
+    }
+  }
+
+  // The cached subscribe function of one event.
+  JsValue _event(string name, func()->JsValue make) {
+    JsValue? e = this._events.get(name);
+    if (e != null) {
+      return e;
+    }
+    JsValue created = make();
+    this._events.set(name, created);
+    return created;
+  }
+
+  ParserApi _getParser() {
+    ParserApi? p = this._parser;
+    if (p != null) {
+      return p;
+    }
+    ParserApi created = new ParserApi(this._core);
+    this._parser = created;
+    return created;
+  }
+
+  BufferNamespaceApi _getBuffer() {
+    BufferNamespaceApi? b = this._buffer;
+    if (b != null) {
+      return b;
+    }
+    BufferNamespaceApi created = new BufferNamespaceApi(this._core);
+    this._register(created);
+    this._buffer = created;
+    return created;
+  }
+
+  JsValue _getModes() {
+    TerminalCore core = this._core;
+    string mouseTrackingMode = "none";
+    string protocol = core.mouseStateService.activeProtocol();
+    if (protocol == "X10") {
+      mouseTrackingMode = "x10";
+    } else if (protocol == "VT200") {
+      mouseTrackingMode = "vt200";
+    } else if (protocol == "DRAG") {
+      mouseTrackingMode = "drag";
+    } else if (protocol == "ANY") {
+      mouseTrackingMode = "any";
+    }
+    return object {
+      applicationCursorKeysMode: core.coreService.decPrivateModes.applicationCursorKeys,
+      applicationKeypadMode: core.coreService.decPrivateModes.applicationKeypad,
+      bracketedPasteMode: core.coreService.decPrivateModes.bracketedPasteMode,
+      insertMode: core.coreService.modes.insertMode,
+      mouseTrackingMode: mouseTrackingMode,
+      originMode: core.coreService.decPrivateModes.origin,
+      reverseWraparoundMode: core.coreService.decPrivateModes.reverseWraparound,
+      sendFocusMode: core.coreService.decPrivateModes.sendFocus,
+      showCursor: !core.coreService.isCursorHidden,
+      synchronizedOutputMode: core.coreService.decPrivateModes.synchronizedOutput,
+      win32InputMode: core.coreService.decPrivateModes.win32InputMode,
+      wraparoundMode: core.coreService.decPrivateModes.wraparound
+    };
+  }
+
+  JsValue _getMarkers() {
+    MarkerApi[] views = [];
+    for (Marker m of this._core.markers()) {
+      views.push(markerApi(m));
+    }
+    return views as JsValue;
+  }
+
+  void _setOptions(JsValue options) {
+    for (string propName of objectKeys(options)) {
+      JS.set(this._publicOptions, propName, options[propName]);
+    }
+  }
+
+  void input(string data, JsValue wasUserInput) {
+    this._core.input(data, wasUserInput == undefined || wasUserInput.truthy());
+  }
+  void resize(JsValue columns, JsValue rows) {
+    int c = verifyInteger(columns);
+    int r = verifyInteger(rows);
+    this._core.resize(c, r);
+  }
+  MarkerApi registerMarker(JsValue cursorYOffset) {
+    int offset = 0;
+    if (cursorYOffset != undefined) {
+      offset = verifyInteger(cursorYOffset);
+    }
+    return markerApi(this._core.registerMarker(offset));
+  }
+  MarkerApi addMarker(JsValue cursorYOffset) {
+    return this.registerMarker(cursorYOffset);
+  }
+  void scrollLines(JsValue amount) {
+    this._core.scrollLines(verifyInteger(amount));
+  }
+  void scrollPages(JsValue pageCount) {
+    this._core.scrollPages(verifyInteger(pageCount));
+  }
+  void scrollToTop() {
+    this._core.scrollToTop();
+  }
+  void scrollToBottom() {
+    this._core.scrollToBottom();
+  }
+  void scrollToLine(JsValue line) {
+    this._core.scrollToLine(verifyInteger(line));
+  }
+  void clear() {
+    this._core.clear();
+  }
+  void write(JsValue data, JsValue callback) {
+    Terminal_coreWrite(this._core, data, callback);
+  }
+  void writeln(JsValue data, JsValue callback) {
+    Terminal_coreWrite(this._core, data, JS.undefined());
+    this._core.write("\r\n", Terminal_callback(callback));
+  }
+  void reset() {
+    this._core.reset();
+  }
+  void loadAddon(JsValue addon) {
+    // TODO: This could cause issues if the addon calls renderer apis
+    this._addonManager.loadAddon(this as JsValue, addon);
+  }
+}
+export constructor Terminal;
+
+void Terminal_checkReadonlyOptions(string propName) {
+  // Throw an error if any constructor only option is modified
+  // from terminal.options
+  // Modifications from anywhere else are allowed
+  if (CONSTRUCTOR_ONLY_OPTIONS.includes(propName)) {
+    throw newError("Option \"" + propName + "\" can only be set in the constructor");
+  }
+}
+
+(func()->void)? Terminal_callback(JsValue callback) {
+  if (callback == null || callback == undefined) {
+    return null;
+  }
+  return () => {
+    callback();
+  };
+}
+
+void Terminal_coreWrite(TerminalCore core, JsValue data, JsValue callback) {
+  if (typeof data == "string") {
+    core.write(data as string, Terminal_callback(callback));
+  } else {
+    core.write(data as Uint8Array, Terminal_callback(callback));
+  }
+}
+
+JsValue renderEventToJs(IRenderEvent e) {
+  return object { start: e.start, end: e.end };
+}
+
+JsValue resizeEventToJs(IBufferResizeEvent e) {
+  // upstream fires the BufferService event object itself
+  return object { cols: e.cols, rows: e.rows, colsChanged: e.colsChanged, rowsChanged: e.rowsChanged };
+}
+
+JsValue terminalProto = JS.get(Terminal, "prototype");
+defineAccessor(terminalProto, "options", JS.method0((JsValue self) => {
+  Terminal t = JS.assume(self);
+  return t._publicOptions;
+}), JS.method1((JsValue self, JsValue options) => {
+  Terminal t = JS.assume(self);
+  t._setOptions(options);
+  return JS.undefined();
+}));
+defineGetter(terminalProto, "rows", JS.method0((JsValue self) => {
+  Terminal t = JS.assume(self);
+  return t._core.rows() as JsValue;
+}));
+defineGetter(terminalProto, "cols", JS.method0((JsValue self) => {
+  Terminal t = JS.assume(self);
+  return t._core.cols() as JsValue;
+}));
+defineGetter(terminalProto, "buffer", JS.method0((JsValue self) => {
+  Terminal t = JS.assume(self);
+  return t._getBuffer() as JsValue;
+}));
+defineGetter(terminalProto, "markers", JS.method0((JsValue self) => {
+  Terminal t = JS.assume(self);
+  return t._getMarkers();
+}));
+defineGetter(terminalProto, "modes", JS.method0((JsValue self) => {
+  Terminal t = JS.assume(self);
+  return t._getModes();
+}));
+defineGetter(terminalProto, "parser", JS.method0((JsValue self) => {
+  Terminal t = JS.assume(self);
+  return t._getParser() as JsValue;
+}));
+defineGetter(terminalProto, "unicode", JS.method0((JsValue self) => {
+  Terminal t = JS.assume(self);
+  t._checkProposedApi();
+  return new UnicodeApi(t._core) as JsValue;
+}));
+defineGetter(terminalProto, "onBell", JS.method0((JsValue self) => {
+  Terminal t = JS.assume(self);
+  return t._event("onBell", () => jsVoidEvent(t._core.onBell));
+}));
+defineGetter(terminalProto, "onBinary", JS.method0((JsValue self) => {
+  Terminal t = JS.assume(self);
+  return t._event("onBinary", () => jsStringEvent(t._core.onBinary));
+}));
+defineGetter(terminalProto, "onCursorMove", JS.method0((JsValue self) => {
+  Terminal t = JS.assume(self);
+  return t._event("onCursorMove", () => jsVoidEvent(t._core.onCursorMove));
+}));
+defineGetter(terminalProto, "onData", JS.method0((JsValue self) => {
+  Terminal t = JS.assume(self);
+  return t._event("onData", () => jsStringEvent(t._core.onData));
+}));
+defineGetter(terminalProto, "onLineFeed", JS.method0((JsValue self) => {
+  Terminal t = JS.assume(self);
+  return t._event("onLineFeed", () => jsVoidEvent(t._core.onLineFeed));
+}));
+defineGetter(terminalProto, "onRender", JS.method0((JsValue self) => {
+  Terminal t = JS.assume(self);
+  return t._event("onRender", () => jsEvent(t._core.onRender, renderEventToJs));
+}));
+defineGetter(terminalProto, "onResize", JS.method0((JsValue self) => {
+  Terminal t = JS.assume(self);
+  return t._event("onResize", () => jsEvent(t._core.onResize, resizeEventToJs));
+}));
+defineGetter(terminalProto, "onScroll", JS.method0((JsValue self) => {
+  Terminal t = JS.assume(self);
+  return t._event("onScroll", () => jsIntEvent(t._core.onScroll()));
+}));
+defineGetter(terminalProto, "onTitleChange", JS.method0((JsValue self) => {
+  Terminal t = JS.assume(self);
+  return t._event("onTitleChange", () => jsStringEvent(t._core.onTitleChange));
+}));
+defineGetter(terminalProto, "onWriteParsed", JS.method0((JsValue self) => {
+  Terminal t = JS.assume(self);
+  return t._event("onWriteParsed", () => jsVoidEvent(t._core.onWriteParsed));
+}));

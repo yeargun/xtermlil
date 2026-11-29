@@ -1,0 +1,3 @@
+// Entry of the headless package (`@xterm/headless`): exports `Terminal` only.
+import { Terminal } from "../headless/public/Terminal";
+export constructor Terminal;

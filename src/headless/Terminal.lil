@@ -1,0 +1,135 @@
+// Port of src/headless/Terminal.ts (the headless core terminal). Getters as methods: buffer(), markers().
+// `super.reset()` is CoreTerminal._coreReset() (the base body, since reset is virtual there).
+import { CoreTerminal, IRenderEvent, IScrollEvent } from "../common/CoreTerminal";
+import { DEFAULT_ATTR_DATA, BufferLine } from "../common/buffer/BufferLine";
+import { Buffer } from "../common/buffer/Buffer";
+import { Marker } from "../common/buffer/Marker";
+import { Emitter, VoidEmitter, forwardEvent, forwardVoidEvent } from "../common/Event";
+import { IDisposable } from "../common/Lifecycle";
+import { IRefreshRowsEvent } from "../common/InputHandler";
+
+export class Terminal extends CoreTerminal {
+  VoidEmitter _onBell;
+  func(func()->void)->IDisposable onBell;
+  VoidEmitter _onCursorMove;
+  func(func()->void)->IDisposable onCursorMove;
+  Emitter<string> _onTitleChange;
+  func(func(string)->void)->IDisposable onTitleChange;
+  Emitter<string> _onA11yCharEmitter;
+  func(func(string)->void)->IDisposable onA11yChar;
+  Emitter<int> _onA11yTabEmitter;
+  func(func(int)->void)->IDisposable onA11yTab;
+
+  init(JsValue options) {
+    super(options);
+    this._onBell = new VoidEmitter();
+    this._register(this._onBell);
+    this.onBell = this._onBell.event;
+    this._onCursorMove = new VoidEmitter();
+    this._register(this._onCursorMove);
+    this.onCursorMove = this._onCursorMove.event;
+    this._onTitleChange = new Emitter();
+    this._register(this._onTitleChange);
+    this.onTitleChange = this._onTitleChange.event;
+    this._onA11yCharEmitter = new Emitter();
+    this._register(this._onA11yCharEmitter);
+    this.onA11yChar = this._onA11yCharEmitter.event;
+    this._onA11yTabEmitter = new Emitter();
+    this._register(this._onA11yTabEmitter);
+    this.onA11yTab = this._onA11yTabEmitter.event;
+
+    this._setup();
+
+    // Setup InputHandler listeners
+    this._register(this._inputHandler.onRequestBell(() => this.bell()));
+    this._register(this._inputHandler.onRequestReset(() => this.reset()));
+    this._register(forwardVoidEvent(this._inputHandler.onCursorMove, this._onCursorMove));
+    this._register(forwardEvent(this._inputHandler.onTitleChange, this._onTitleChange));
+    this._register(forwardEvent(this._inputHandler.onA11yChar, this._onA11yCharEmitter));
+    this._register(forwardEvent(this._inputHandler.onA11yTab, this._onA11yTabEmitter));
+    this._register(this._inputHandler.onRequestRefreshRows((IRefreshRowsEvent? e) => {
+      if (e != null) {
+        this._onRender.fire(new IRenderEvent(e.start, e.end));
+      } else {
+        this._onRender.fire(new IRenderEvent(0, this.rows() - 1));
+      }
+    }));
+  }
+
+  /**
+   * Convenience property to active buffer.
+   */
+  Buffer buffer() {
+    return this.buffers().active();
+  }
+
+  // TODO: Support paste here?
+
+  Marker[] markers() {
+    return this.buffer().markers;
+  }
+
+  Marker registerMarker(int cursorYOffset) {
+    return this.buffer().addMarker(this.buffer().ybase + this.buffer().y + cursorYOffset);
+  }
+
+  void bell() {
+    this._onBell.fire();
+  }
+
+  override void input(string data, bool wasUserInput = true) {
+    this.coreService.triggerDataEvent(data, wasUserInput);
+  }
+
+  /**
+   * Resizes the terminal.
+   *
+   * @param x The number of columns to resize to.
+   * @param y The number of rows to resize to.
+   */
+  override void resize(int x, int y) {
+    if (x == this.cols() && y == this.rows()) {
+      return;
+    }
+
+    this._coreResize(x, y);
+  }
+
+  /**
+   * Clear the entire buffer, making the prompt line the new first line.
+   */
+  void clear() {
+    Buffer buffer = this.buffer();
+    buffer.clearAllMarkers();
+    BufferLine? keep = buffer.lines.get(buffer.ybase + buffer.y);
+    buffer.lines.set(0, keep);
+    buffer.lines.setLength(1);
+    buffer.ydisp = 0;
+    buffer.ybase = 0;
+    buffer.y = 0;
+    for (int i = 1; i < this.rows(); i++) {
+      buffer.lines.push(buffer.getBlankLine(DEFAULT_ATTR_DATA));
+    }
+    this._onScroll.fire(new IScrollEvent(buffer.ydisp));
+  }
+
+  /**
+   * Reset terminal.
+   * Note: Calling this directly from JS is synchronous but does not clear
+   * input buffers and does not reset the parser, thus the terminal will
+   * continue to apply pending input data.
+   * If you need in band reset (synchronous with input data) consider
+   * using DECSTR (soft reset, CSI ! p) or RIS instead (hard reset, ESC c).
+   */
+  override void reset() {
+    /**
+     * Since _setup handles a full terminal creation, we have to carry forward
+     * a few things that should not reset.
+     */
+    this.options().rows = this.rows();
+    this.options().cols = this.cols();
+
+    this._setup();
+    this._coreReset();
+  }
+}
