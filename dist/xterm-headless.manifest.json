@@ -13,8 +13,8 @@
           "closure": [
             "xterm-headless.cjs"
           ],
-          "row": 32484,
-          "raw_row": 147837
+          "row": 32558,
+          "raw_row": 148415
         }
       ],
       "files": [
@@ -79,16 +79,16 @@
           "anchored": true,
           "imports": [],
           "dynamic_imports": [],
-          "bytes": 147837,
-          "codec_bytes": 32484,
-          "sha256": "7c5aed228cd29de152d3699545769dd60f28204b471e6e139432c315842f69ea"
+          "bytes": 148415,
+          "codec_bytes": 32558,
+          "sha256": "75c845974b0e928277200ab365c91369aef9e2ccd1483737af03adda8449d58e"
         }
       ],
       "side_effects": [
         "xterm-headless.cjs"
       ],
-      "codec_total": 32484,
-      "rows_total": 32484,
+      "codec_total": 32558,
+      "rows_total": 32558,
       "setters": 0,
       "output": "primary",
       "codec": "brotli",
@@ -139,7 +139,7 @@
       ]
     }
   ],
-  "source_sha256": "047318511caec70b9bca27032eb96de18648eeed32407bb60bc8f4ed92545f17",
+  "source_sha256": "57a1f66dcac2f3edd28eef43df46e0e7e16482be2d005cb62127a4f34b2df592",
   "inputs": {
     "root": 0,
     "entries": [
@@ -307,8 +307,8 @@
       },
       {
         "path": "/Users/yeargun/xtermlil/src/common/buffer/BufferLine.lil",
-        "bytes": 19573,
-        "sha256": "bd1d1c742a881c575ebaf28a41a93c92aabff4dc709765dcd10624799f9d5c55",
+        "bytes": 20831,
+        "sha256": "cde4b293eb4b4099742ff43e1d6a2564c28cea7e5a236c4bd6e3a00c5b30bcae",
         "dependencies": [
           11,
           14,
@@ -451,8 +451,8 @@
       },
       {
         "path": "/Users/yeargun/xtermlil/src/common/services/UnicodeService.lil",
-        "bytes": 4812,
-        "sha256": "ea95ac0148cc46d9bddd993c25d962f2362730fe1e8a17421fc9a8340b43f336",
+        "bytes": 5992,
+        "sha256": "d57bac0a423a54dec59fa263c8fccdbc858cb91477f895f36a36a78a50dc6820",
         "dependencies": [
           5,
           4,
@@ -480,8 +480,8 @@
       },
       {
         "path": "/Users/yeargun/xtermlil/src/common/input/UnicodeV6.lil",
-        "bytes": 5271,
-        "sha256": "9e95581cccee0651baab8233b3c1dd4c8d644f44afdc97f37c2fefb06af63b2a",
+        "bytes": 4952,
+        "sha256": "05cff7a8fb4aa2bd650640b99f274c0e6f4e548f1c864ec0818a79d72495d439",
         "dependencies": [
           25
         ],

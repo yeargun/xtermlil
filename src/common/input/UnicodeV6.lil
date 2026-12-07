@@ -1,5 +1,5 @@
 // Port of src/common/input/UnicodeV6.ts. Range tables are flattened [lo, hi] pairs.
-import { IUnicodeVersionProvider, UnicodeService_extractWidth, UnicodeService_createPropertyValue } from "../services/UnicodeService";
+import { IUnicodeVersionProvider, widthCharProperties } from "../services/UnicodeService";
 
 // [lo, hi] pairs, flattened
 const int[] BMP_COMBINING = [
@@ -126,6 +126,7 @@ export class UnicodeV6 extends IUnicodeVersionProvider {
     } else {
       this._table = t;
     }
+    this.bmpWidths = this._table;
   }
 
   override string version() {
@@ -142,16 +143,6 @@ export class UnicodeV6 extends IUnicodeVersionProvider {
   }
 
   override int charProperties(int codepoint, int preceding) {
-    int width = this.wcwidth(codepoint);
-    bool shouldJoin = width == 0 && preceding != 0;
-    if (shouldJoin) {
-      int oldWidth = UnicodeService_extractWidth(preceding);
-      if (oldWidth == 0) {
-        shouldJoin = false;
-      } else if (oldWidth > width) {
-        width = oldWidth;
-      }
-    }
-    return UnicodeService_createPropertyValue(0, width, shouldJoin);
+    return widthCharProperties(this.wcwidth(codepoint), preceding);
   }
 }

@@ -212,8 +212,8 @@ declare class ExtendedAttrs {
 declare class BufferLine {
   _buffer: Uint32Array;
   _data: Uint32Array;
-  _combined: Map<number, string>;
-  _extendedAttrs: Map<number, ExtendedAttrs>;
+  _combined: Map<number, string> | null | undefined;
+  _extendedAttrs: Map<number, ExtendedAttrs> | null | undefined;
   length: number;
   isWrapped: boolean;
   _cacheValid: boolean;
@@ -251,6 +251,9 @@ declare class BufferLine {
   translateToString(p0?: boolean, p1?: number, p2?: number | null | undefined, p3?: number[] | null | undefined): string;
   _copyCellMapsFrom(p0: BufferLine, p1: number, p2: number): void;
   _copySparseMapsFrom(p0: BufferLine): void;
+  _combinedAt(p0: number): string;
+  _setCombined(p0: number, p1: string): void;
+  _setExtended(p0: number, p1: ExtendedAttrs): void;
 }
 declare class CellData extends AttributeData {
   fg: number;
@@ -978,6 +981,7 @@ declare class UnicodeService extends IDisposable {
   _versions: string[];
   _active: string;
   _activeProvider: IUnicodeVersionProvider | null | undefined;
+  _activeBmpWidths: Uint8Array | null | undefined;
   _onChange: Emitter<string>;
   onChange: (p0: (p0: string) => void) => IDisposable;
   constructor();
@@ -991,6 +995,7 @@ declare class UnicodeService extends IDisposable {
   charProperties(p0: number, p1: number): number;
 }
 declare class IUnicodeVersionProvider {
+  bmpWidths: Uint8Array | null | undefined;
   version(): string;
   wcwidth(p0: number): number;
   charProperties(p0: number, p1: number): number;

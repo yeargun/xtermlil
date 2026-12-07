@@ -10,6 +10,9 @@ import { IDisposable } from "../Lifecycle";
 import { newError } from "../Host";
 
 export sealed class IUnicodeVersionProvider {
+  // Built-in providers fill this with wcwidth for every BMP code point, so UnicodeService resolves
+  // BMP characters (the print hot path) without a provider call. Null for JavaScript providers.
+  Uint8Array? bmpWidths = null;
   virtual string version() { return ""; }
   virtual int wcwidth(int ucs) { return 1; }
   virtual int charProperties(int codepoint, int preceding) { return 0; }
@@ -49,6 +52,22 @@ export int UnicodeService_createPropertyValue(int state, int width, bool shouldJ
   return ((state & 0xffffff) << 3) | ((width & 3) << 1) | (if (shouldJoin) { 1 } else { 0 });
 }
 
+// charProperties of the built-in providers (UnicodeV6, UnicodeV11) for a character of wcwidth
+// `width`: a zero-width character joins a preceding character that has a width and takes it over.
+export int widthCharProperties(int width, int preceding) {
+  int w = width;
+  bool shouldJoin = w == 0 && preceding != 0;
+  if (shouldJoin) {
+    int oldWidth = UnicodeService_extractWidth(preceding);
+    if (oldWidth == 0) {
+      shouldJoin = false;
+    } else if (oldWidth > w) {
+      w = oldWidth;
+    }
+  }
+  return UnicodeService_createPropertyValue(0, w, shouldJoin);
+}
+
 export class UnicodeService extends IDisposable {
   // Insertion order kept in _versions (Object.keys order of upstream's map; registering an
   // existing version replaces the provider and keeps its place).
@@ -56,6 +75,7 @@ export class UnicodeService extends IDisposable {
   string[] _versions = [];
   string _active = "";
   IUnicodeVersionProvider? _activeProvider = null;
+  Uint8Array? _activeBmpWidths = null;
 
   Emitter<string> _onChange;
   func(func(string)->void)->IDisposable onChange;
@@ -85,6 +105,7 @@ export class UnicodeService extends IDisposable {
     }
     this._active = version;
     this._activeProvider = p;
+    this._activeBmpWidths = p.bmpWidths;
     this._onChange.fire(version);
   }
 
@@ -101,6 +122,10 @@ export class UnicodeService extends IDisposable {
 
   // Unicode version dependent interface.
   int wcwidth(int num) {
+    Uint8Array? bmp = this._activeBmpWidths;
+    if (bmp != null && num >= 0 && num < 65536) {
+      return bmp[num];
+    }
     IUnicodeVersionProvider? p = this._activeProvider;
     if (p == null) {
       throw newError("no Unicode version registered");
@@ -144,6 +169,10 @@ export class UnicodeService extends IDisposable {
   }
 
   int charProperties(int codepoint, int preceding) {
+    Uint8Array? bmp = this._activeBmpWidths;
+    if (bmp != null && codepoint >= 0 && codepoint < 65536) {
+      return widthCharProperties(bmp[codepoint], preceding);
+    }
     IUnicodeVersionProvider? p = this._activeProvider;
     if (p == null) {
       throw newError("no Unicode version registered");

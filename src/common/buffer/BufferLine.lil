@@ -43,10 +43,10 @@ CellData _newNullCell() {
 export class BufferLine {
   Uint32Array _buffer;
   Uint32Array _data;
-  // Sparse cache; only read when `IS_COMBINED_MASK` is set in `_data`.
-  Map<int, string> _combined = new Map();
-  // Sparse cache; only read when `HAS_EXTENDED` is set in `_data`.
-  Map<int, ExtendedAttrs> _extendedAttrs = new Map();
+  // Sparse caches, only read when `IS_COMBINED_MASK` / `HAS_EXTENDED` is set in `_data`. Most
+  // lines never hold either, so the maps are created on first write and dropped on blanking.
+  Map<int, string>? _combined = null;
+  Map<int, ExtendedAttrs>? _extendedAttrs = null;
   int length;
   bool isWrapped;
 
@@ -72,7 +72,7 @@ export class BufferLine {
     int cp = content & Content.CODEPOINT_MASK;
     int fg = this._data[index * CELL_INDICIES + CELL_FG];
     if ((content & Content.IS_COMBINED_MASK) != 0) {
-      string comb = this._combined.get(index) ?? "";
+      string comb = this._combinedAt(index);
       return new CharData(fg, comb, content >> Content.WIDTH_SHIFT, comb.charCodeAt(comb.length - 1) | 0);
     }
     string chars = if (cp != 0) { stringFromCodePoint(cp) } else { "" };
@@ -84,7 +84,7 @@ export class BufferLine {
     this._cacheValid = false;
     this._data[index * CELL_INDICIES + CELL_FG] = value.attr;
     if (value.chars.length > 1) {
-      this._combined.set(index, value.chars);
+      this._setCombined(index, value.chars);
       this._data[index * CELL_INDICIES + CELL_CONTENT] = index | Content.IS_COMBINED_MASK | (value.width << Content.WIDTH_SHIFT);
     } else {
       this._data[index * CELL_INDICIES + CELL_CONTENT] = (value.chars.charCodeAt(0) | 0) | (value.width << Content.WIDTH_SHIFT);
@@ -115,7 +115,7 @@ export class BufferLine {
   int getCodePoint(int index) {
     int content = this._data[index * CELL_INDICIES + CELL_CONTENT];
     if ((content & Content.IS_COMBINED_MASK) != 0) {
-      string comb = this._combined.get(index) ?? "";
+      string comb = this._combinedAt(index);
       return comb.charCodeAt(comb.length - 1) | 0;
     }
     return content & Content.CODEPOINT_MASK;
@@ -128,7 +128,7 @@ export class BufferLine {
   string getString(int index) {
     int content = this._data[index * CELL_INDICIES + CELL_CONTENT];
     if ((content & Content.IS_COMBINED_MASK) != 0) {
-      return this._combined.get(index) ?? "";
+      return this._combinedAt(index);
     }
     if ((content & Content.CODEPOINT_MASK) != 0) {
       return stringFromCodePoint(content & Content.CODEPOINT_MASK);
@@ -148,7 +148,7 @@ export class BufferLine {
     cell.fg = this._data[startIndex + CELL_FG];
     cell.bg = this._data[startIndex + CELL_BG];
     if ((cell.content & Content.IS_COMBINED_MASK) != 0) {
-      cell.combinedData = this._combined.get(index) ?? "";
+      cell.combinedData = this._combinedAt(index);
     } else {
       cell.combinedData = "";
     }
@@ -170,7 +170,8 @@ export class BufferLine {
 
   ExtendedAttrs getExtended(int index) {
     if ((this._data[index * CELL_INDICIES + CELL_BG] & BgFlags.HAS_EXTENDED) != 0) {
-      ExtendedAttrs? e = this._extendedAttrs.get(index);
+      Map<int, ExtendedAttrs>? attrs = this._extendedAttrs;
+      ExtendedAttrs? e = if (attrs != null) { attrs.get(index) } else { null };
       if (e != null) {
         return e;
       }
@@ -187,10 +188,10 @@ export class BufferLine {
   void setCell(int index, CellData cell) {
     this._cacheValid = false;
     if ((cell.content & Content.IS_COMBINED_MASK) != 0) {
-      this._combined.set(index, cell.combinedData);
+      this._setCombined(index, cell.combinedData);
     }
     if ((cell.bg & BgFlags.HAS_EXTENDED) != 0) {
-      this._extendedAttrs.set(index, cell.extended);
+      this._setExtended(index, cell.extended);
     }
     int i = index * CELL_INDICIES;
     this._data[i + CELL_CONTENT] = cell.content;
@@ -202,7 +203,7 @@ export class BufferLine {
   void setCellFromCodepoint(int index, int codePoint, int width, AttributeData attrs) {
     this._cacheValid = false;
     if ((attrs.bg & BgFlags.HAS_EXTENDED) != 0) {
-      this._extendedAttrs.set(index, attrs.extended);
+      this._setExtended(index, attrs.extended);
     }
     int idx = index * CELL_INDICIES;
     this._data[idx + CELL_CONTENT] = codePoint | (width << Content.WIDTH_SHIFT);
@@ -216,11 +217,11 @@ export class BufferLine {
     int content = this._data[index * CELL_INDICIES + CELL_CONTENT];
     if ((content & Content.IS_COMBINED_MASK) != 0) {
       // we already have a combined string, simply add
-      this._combined.set(index, (this._combined.get(index) ?? "") + stringFromCodePoint(codePoint));
+      this._setCombined(index, this._combinedAt(index) + stringFromCodePoint(codePoint));
     } else {
       if ((content & Content.CODEPOINT_MASK) != 0) {
         // move current leading char + new one into combined string, set combined flag
-        this._combined.set(index, stringFromCodePoint(content & Content.CODEPOINT_MASK) + stringFromCodePoint(codePoint));
+        this._setCombined(index, stringFromCodePoint(content & Content.CODEPOINT_MASK) + stringFromCodePoint(codePoint));
         content &= Content.CODEPOINT_MASK ^ -1; // set codepoint in buffer to 0
         content |= Content.IS_COMBINED_MASK;
       } else {
@@ -349,9 +350,15 @@ export class BufferLine {
       // optimization: just shrink the view on existing buffer
       this._data = this._data.subarray(0, uint32Cells);
       // Remove any cut off combined data and extended attributes
+      Map<int, string>? combined = this._combined;
+      Map<int, ExtendedAttrs>? extended = this._extendedAttrs;
       for (int key = cols; key < this.length; key++) {
-        this._combined.delete(key);
-        this._extendedAttrs.delete(key);
+        if (combined != null) {
+          combined.delete(key);
+        }
+        if (extended != null) {
+          extended.delete(key);
+        }
       }
       // handle fullwidth at line end: reset last cell if it is first cell of a wide char
       if (cols != 0 && this.getWidth(cols - 1) == 2) {
@@ -384,8 +391,8 @@ export class BufferLine {
       }
       return;
     }
-    this._combined = new Map();
-    this._extendedAttrs = new Map();
+    this._combined = null;
+    this._extendedAttrs = null;
     for (int i = 0; i < this.length; ++i) {
       this.setCell(i, fillCellData);
     }
@@ -403,8 +410,8 @@ export class BufferLine {
     this.length = line.length;
     if (blank) {
       // a blank line may never hold combined or extended attrs
-      this._combined = new Map();
-      this._extendedAttrs = new Map();
+      this._combined = null;
+      this._extendedAttrs = null;
     } else {
       this._copySparseMapsFrom(line);
     }
@@ -498,7 +505,7 @@ export class BufferLine {
       int content = data[startCol * CELL_INDICIES + CELL_CONTENT];
       int cp = content & Content.CODEPOINT_MASK;
       string chars = if ((content & Content.IS_COMBINED_MASK) != 0) {
-        this._combined.get(startCol) ?? ""
+        this._combinedAt(startCol)
       } else {
         if (cp != 0) { stringFromCodePoint(cp) } else { WHITESPACE_CELL_CHAR }
       };
@@ -526,25 +533,60 @@ export class BufferLine {
   void _copyCellMapsFrom(BufferLine src, int srcCol, int destCol) {
     int srcStart = srcCol * CELL_INDICIES;
     if ((src._data[srcStart + CELL_CONTENT] & Content.IS_COMBINED_MASK) != 0) {
-      string? c = src._combined.get(srcCol);
+      Map<int, string>? combined = src._combined;
+      string? c = if (combined != null) { combined.get(srcCol) } else { null };
       if (c != null) {
-        this._combined.set(destCol, c);
+        this._setCombined(destCol, c);
       }
     }
     if ((src._data[srcStart + CELL_BG] & BgFlags.HAS_EXTENDED) != 0) {
-      ExtendedAttrs? e = src._extendedAttrs.get(srcCol);
+      Map<int, ExtendedAttrs>? extended = src._extendedAttrs;
+      ExtendedAttrs? e = if (extended != null) { extended.get(srcCol) } else { null };
       if (e != null) {
-        this._extendedAttrs.set(destCol, e);
+        this._setExtended(destCol, e);
       }
     }
   }
 
   // Rebuild sparse maps from another line, keyed only by `_data` flags.
   void _copySparseMapsFrom(BufferLine line) {
-    this._combined = new Map();
-    this._extendedAttrs = new Map();
+    this._combined = null;
+    this._extendedAttrs = null;
+    if (line._combined == null && line._extendedAttrs == null) {
+      return;
+    }
     for (int i = 0; i < line.length; i++) {
       this._copyCellMapsFrom(line, i, i);
+    }
+  }
+
+  string _combinedAt(int index) {
+    Map<int, string>? combined = this._combined;
+    if (combined == null) {
+      return "";
+    }
+    return combined.get(index) ?? "";
+  }
+
+  void _setCombined(int index, string chars) {
+    Map<int, string>? combined = this._combined;
+    if (combined == null) {
+      Map<int, string> created = new Map();
+      created.set(index, chars);
+      this._combined = created;
+    } else {
+      combined.set(index, chars);
+    }
+  }
+
+  void _setExtended(int index, ExtendedAttrs attrs) {
+    Map<int, ExtendedAttrs>? extended = this._extendedAttrs;
+    if (extended == null) {
+      Map<int, ExtendedAttrs> created = new Map();
+      created.set(index, attrs);
+      this._extendedAttrs = created;
+    } else {
+      extended.set(index, attrs);
     }
   }
 }
